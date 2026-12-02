@@ -55,6 +55,10 @@ namespace TankRig.FX
         public float dustSize = 0.65f;
         [Header("Look")]
         [Range(0f, 1f)] public float cloudOpacity = 0.75f;
+        [Tooltip("s: the muzzle cloud and the ground dust stay this much longer after their baked shot ends (their last frame, drifting and dissolving)")]
+        [Range(0f, 15f)] public float smokeLinger = 0.7f;
+        [Tooltip("how long the dust and smoke puffs of the shot last (x their own lifetimes): they thin out in patches as they go")]
+        [Range(0.5f, 5f)] public float smokeLifeScale = 1.1f;
         [Tooltip("the dust cloud: kept thin (the footage never hides the tank)")] [Range(0f, 1f)] public float dustOpacity = 0.3f;
         [Tooltip("nits of the fireball at full temperature")] public float fireballRadiance = 6e5f;
         [Header("Dust on the tank")]
@@ -65,7 +69,7 @@ namespace TankRig.FX
         [Tooltip("s: how long smoke keeps coming out of the bore")] public float boreSmokeTime = 4f;
         [Tooltip("streaks per second right after the fire (falls off to none): stretched by their speed they join into one jet")] public float boreSmokeRate = 200f;
         [Tooltip("m: jet thickness at the muzzle (x the calibre's; it swells about 4x)")] public float boreSmokeSize = 0.084f;
-        [Tooltip("m/s: jet speed out of the bore right after the fire (falls off with the gas pressure)")] public float boreSmokeSpeed = 30f;
+        [Tooltip("m/s: jet speed out of the bore right after the fire (falls off with the gas pressure)")] public float boreSmokeSpeed = 18f;
         [Tooltip("s: streak length = speed x this (longer: a more continuous jet)")] public float boreSmokeStretch = 0.084f;
         [Range(0f, 1f)] public float boreSmokeOpacity = 0.6f;
         [Tooltip("ground colour of the dust (alpha 0 = the tank's dust colour from TankDustFX, else dry soil)")] public Color dustColor = new Color(0f, 0f, 0f, 0f);
@@ -108,8 +112,8 @@ namespace TankRig.FX
         float J(float a) => 1f + (R() * 2f - 1f) * a;
         Transform M => muzzle ? muzzle : transform;
 
-        public Vector3 SunDir => sun ? -sun.transform.forward : Vector3.up;
-        public Color SunLux => sun ? sun.color.linear * sun.intensity * Mathf.CorrelatedColorTemperatureToRGB(sun.useColorTemperature ? sun.colorTemperature : 6500f).linear : Color.white * 100000f;
+        public Vector3 SunDir => FxScene.DirOf(sun ? sun : FxScene.Sun);
+        public Color SunLux => FxScene.LuxOf(sun ? sun : FxScene.Sun);
         public Color Ambient => ambient;
         /// <summary>The flash (flame cone, jets, light) of the main gun.</summary>
         public GunFlashFX Flash => flash;
@@ -461,10 +465,10 @@ namespace TankRig.FX
                 Add(new GunFlashFX.Particle
                 {
                     pos = p + Vector3.up * 0.25f, type = (float)GunFlashFX.PType.Dust, axis = new Vector3(col.r, col.g, col.b),
-                    width = (0.65f + 0.35f * R()) * Mathf.Sqrt(s), grow = 2.4f + 0.8f * R(),
+                    width = (0.5f + 1.0f * R() * R()) * Mathf.Sqrt(s), grow = 1.8f + 1.6f * R(),
                     intensity = Mathf.Min(1f, (0.27f + 0.12f * R()) * (0.5f + 0.5f * strength) * dustOpacity / 0.6f), seed = R() * 100f, life = 1f,
                     extra = new Vector4(0.3f, 1f, 0f, 0f)
-                }, Mathf.Max(0f, fx.shockDust.delay + d / 900f + 0.01f * R() - shift), (3.5f + 2.5f * R()) * fx.shockDust.duration, v, 5f, 1f, behind ? 0.6f : 0.25f);   // lingers; behind the hull it climbs
+                }, Mathf.Max(0f, fx.shockDust.delay + d / 900f + 0.01f * R() - shift), (3.5f + 2.5f * R()) * fx.shockDust.duration * smokeLifeScale, v, 5f, 1f, behind ? 0.6f : 0.25f);   // lingers; behind the hull it climbs
             }
         }
 
@@ -495,12 +499,41 @@ namespace TankRig.FX
                 Add(new GunFlashFX.Particle
                 {
                     pos = w + n * 0.05f + new Vector3(R() - 0.5f, 0f, R() - 0.5f) * 0.3f, type = (float)GunFlashFX.PType.Dust, axis = new Vector3(col.r, col.g, col.b),
-                    width = (0.22f + 0.15f * R()) * Mathf.Sqrt(s), grow = 2.8f + 1.0f * R(),
+                    width = (0.18f + 0.36f * R() * R()) * Mathf.Sqrt(s), grow = 2.2f + 1.8f * R(),
                     intensity = Mathf.Min(1f, hullDustOpacity * (0.42f + 0.3f * R()) * (0.5f + 0.5f * strength)), seed = R() * 100f, life = 1f,
                     extra = new Vector4(0.15f, 1f, 0f, 0f)
-                }, Mathf.Max(0f, fx.hullDust.delay + d / 900f + 0.008f * R() - shift), (1.6f + 1.4f * R()) * fx.hullDust.duration, v, 3.5f, 1f, 0.35f);
+                }, Mathf.Max(0f, fx.hullDust.delay + d / 900f + 0.008f * R() - shift), (1.6f + 1.4f * R()) * fx.hullDust.duration * smokeLifeScale, v, 3.5f, 1f, 0.35f);
             }
             hullLoad = Mathf.Max(0f, hullLoad - 0.55f);   // most of it is gone now
+        }
+
+        /// <summary>
+        /// A shell flying low over the ground: its shock wave lifts a little dust off the ground under it, pushed out to
+        /// both sides of its path (the shell's ground dust line). <paramref name="strength"/> 0..1 (how low and how near).
+        /// </summary>
+        public void ShellDustAt(Vector3 ground, Vector3 dir, float strength, float delay = 0f)
+        {
+            if (strength <= 0.02f) return;
+            Color col = DustColour();
+            Vector3 flat = Vector3.ProjectOnPlane(dir, Vector3.up);
+            Vector3 side = flat.sqrMagnitude > 1e-6f ? Vector3.Cross(Vector3.up, flat.normalized) : Vector3.right;
+            curKind = "shellline";
+            // one or two puffs, off to either side at random (not a mirrored pair), each its own size and drift
+            int n = R() < 0.55f ? 1 : 2;
+            for (int i = 0; i < n; i++)
+            {
+                float sd = R() < 0.5f ? 1f : -1f;
+                float off = (0.2f + 1.3f * R()) * sd;
+                Vector3 v = side * sd * (1.5f + 6f * R()) * strength + Vector3.up * (0.4f + 1.4f * R()) * strength + flat.normalized * (1f + 4f * R()) * strength;
+                Add(new GunFlashFX.Particle
+                {
+                    pos = ground + Vector3.up * (0.1f + 0.2f * R()) + side * off + flat.normalized * (R() - 0.5f) * 2f, type = (float)GunFlashFX.PType.Dust, axis = new Vector3(col.r, col.g, col.b),
+                    width = (0.5f + 1.1f * R() * R()) * (0.6f + 0.4f * strength), grow = 1.8f + 1.2f * R(),
+                    intensity = Mathf.Min(1f, (0.25f + 0.25f * R()) * Mathf.Sqrt(strength) * dustOpacity / 0.3f), seed = R() * 100f, life = 1f,
+                    extra = new Vector4(0.2f, 1f, 0f, 0f),
+                }, delay + 0.03f * R(), (2.5f + 3f * R()) * fx.shockDust.duration * smokeLifeScale, v, 4f, 1f, 0.3f);   // hangs a while, then drifts off
+            }
+            curKind = "";
         }
 
         /// <summary>One shot of the main gun.</summary>
@@ -565,11 +598,11 @@ namespace TankRig.FX
                 // on the ground in front of a level gun, out along the bore in the air for a raised one
                 Vector3 cPos = Vector3.Lerp(Place(at, FlashAtlas.SliceSmoke, mp, under, bore, k, ground), AlongBore(at, FlashAtlas.SliceSmoke, mp, f, perpUp, k * 0.85f), up01);
                 Baked(FlashAtlas.SliceSmoke, cPos, at.timing[FlashAtlas.SliceSmoke].w * k, yaw, false,
-                      rate, c.cloud.delay, cloudOpacity * c.cloud.amount, 0.1f, 1.4f, smokeCol, 0f, 0.6f, 1f, 0.25f, elev * up01);
-                Vector3 off = side * (R() < 0.5f ? 1f : -1f) * (1.5f + 1.5f * R()) * k + bore * (R() - 0.5f) * 2f * k;
+                      rate, c.cloud.delay, cloudOpacity * c.cloud.amount, 0.1f, 1.4f, smokeCol, 0f, 0.6f, 1f, 0.25f, elev * up01, smokeLinger * c.cloud.duration);
+                Vector3 off = side * (R() < 0.5f ? 1f : -1f) * (0.5f + 0.8f * R()) * k + bore * (R() - 0.5f) * 1.2f * k;   // overlapping the first: one cloud
                 Vector3 c2 = Vector3.Lerp(Place(at, FlashAtlas.SliceSmoke, mp, under, bore, k * 0.7f, ground), AlongBore(at, FlashAtlas.SliceSmoke, mp, f, perpUp, k * 0.6f), up01);
                 Baked(FlashAtlas.SliceSmoke, c2 + off, at.timing[FlashAtlas.SliceSmoke].w * k * 0.7f, yaw + (R() - 0.5f) * 1.2f, false,
-                      rate * J(0.1f), c.cloud.delay + 0.05f, 0.6f * cloudOpacity * c.cloud.amount, 0.12f, 1.2f, smokeCol, 0f, 0.6f, 1f, 0.3f, elev * up01);
+                      rate * J(0.1f), c.cloud.delay + 0.05f, 0.45f * cloudOpacity * c.cloud.amount, 0.12f, 1.4f, smokeCol, 0f, 0.6f, 1f, 0.3f, elev * up01, smokeLinger * c.cloud.duration);
             }
             // dust off the ground under the gun: the baked cloud (round: it keeps its width seen along the bore) and two to the sides
             curKind = "dustcard";
@@ -577,14 +610,14 @@ namespace TankRig.FX
             {
                 float k = s * dustSize, rate = J(0.08f) / c.dust.duration;
                 Baked(FlashAtlas.SliceDust, Place(at, FlashAtlas.SliceDust, mp, under, bore, k, true), at.timing[FlashAtlas.SliceDust].w * k, yaw, false,
-                      rate, c.dust.delay, dustOpacity * c.dust.amount * groundK, 0.06f, 1.2f, dust, 0f, 0.5f, 0.8f, 0.1f);
+                      rate, c.dust.delay, dustOpacity * c.dust.amount * groundK, 0.06f, 1.2f, dust, 0f, 0.5f, 0.8f, 0.1f, 0f, smokeLinger * c.dust.duration);
                 for (int i = 0; i < 2; i++)
                 {
                     float sd = i == 0 ? 1f : -1f;
-                    Vector3 off = side * sd * (2.5f + 2f * R()) * k * 2f + bore * (R() - 0.2f) * 3f * k;
+                    Vector3 off = side * sd * (1.0f + 1.2f * R()) * k * 2f + bore * (R() - 0.2f) * 2f * k;   // overlapping the middle one: one cloud
                     float y2 = yaw + sd * (0.6f + 0.4f * R());   // turned a little out to its side
                     Baked(FlashAtlas.SliceDust, Place(at, FlashAtlas.SliceDust, mp, under, bore, k * 0.6f, true) + off, at.timing[FlashAtlas.SliceDust].w * k * 0.6f, y2, false,
-                          rate * J(0.1f), c.dust.delay + 0.04f + 0.05f * R(), 0.6f * dustOpacity * c.dust.amount * groundK, 0.06f, 1.0f, dust, 0f, 0.5f, 0.8f, 0.1f);
+                          rate * J(0.1f), c.dust.delay + 0.04f + 0.05f * R(), 0.45f * dustOpacity * c.dust.amount * groundK, 0.06f, 1.3f, dust, 0f, 0.5f, 0.8f, 0.1f, 0f, smokeLinger * c.dust.duration);
                 }
             }
             // shock dust: low puffs racing out with the blast wave, to the sides and ahead (little behind: the hull is there)
@@ -603,9 +636,9 @@ namespace TankRig.FX
                     Add(new GunFlashFX.Particle
                     {
                         pos = pos, type = (float)GunFlashFX.PType.Dust, axis = new Vector3(dust.r, dust.g, dust.b),
-                        width = (0.7f + 0.4f * R()) * s, grow = 2.4f + 0.8f * R(), intensity = Mathf.Min(1f, (0.3f + 0.15f * R()) * dustOpacity / 0.6f), seed = R() * 100f, life = 1f,
+                        width = (0.55f + 1.1f * R() * R()) * s, grow = 1.8f + 1.6f * R(), intensity = Mathf.Min(1f, (0.3f + 0.15f * R()) * dustOpacity / 0.6f), seed = R() * 100f, life = 1f,
                         extra = new Vector4(0.25f, 1f, 0f, 0f)   // billow mode; holds the first quarter of its life
-                    }, c.shockDust.delay + 0.01f + r0 / 900f + 0.015f * R(), (2.5f + 1.5f * R()) * c.shockDust.duration, dir * v + up * (0.6f + 1.4f * R()), 6f, 1f, 0.25f);
+                    }, c.shockDust.delay + 0.01f + r0 / 900f + 0.015f * R(), (2.5f + 1.5f * R()) * c.shockDust.duration * smokeLifeScale, dir * v + up * (0.6f + 1.4f * R()), 6f, 1f, 0.25f);
                 }
             }
             // dust shaken off the tank, and raised off the ground along it: from the tank's real top surface (GPU height
@@ -647,17 +680,22 @@ namespace TankRig.FX
                               : muzzlePos + bore * pl.x * k + Vector3.up * pl.y * k;
         }
 
+        /// <summary>Debug: leave out the end-on cards (to compare with the side-on cards alone).</summary>
+        public static bool NoEndCards;
+
         void Baked(int slice, Vector3 pos, float half, float yaw, bool narrowAlong, float rate, float delay, float opacity, float fadeIn, float fadeOut,
-                   Color albedo, float emission, float drag, float windK, float rise, float elev = 0f)
+                   Color albedo, float emission, float drag, float windK, float rise, float elev = 0f, float linger = 0f)
         {
             var at = FlashAtlas.Default;
             var tm = at.timing[slice];
             if (recordSources) DebugSources.Add((curKind, pos, opacity, half));
             float life = Mathf.Max((tm.y - tm.x) / Mathf.Max(rate, 0.05f), 0.02f);
+            // lingering: the last frame stays (it keeps drifting and rising) and the dissolve takes longer
+            life += linger; fadeOut += 0.8f * linger;
             // a card baked side-on stands up like a wall seen from above: where the atlas has the top-down view, both go
             // out and the shader cross-fades them by how steeply the camera looks down (extra.x: 10 side, 20 top + lighting)
-            int top = at.top[slice];
-            float role = top >= 0 ? 10f : 0f;
+            int top = at.top[slice], end = NoEndCards ? -1 : at.end[slice];
+            float role = top >= 0 ? (end >= 0 ? 40f : 10f) : 0f;   // side-on: with a top-down partner, and an end-on one
             int first = puffs.Count;
             puffs.Add(new Puff
             {
@@ -671,6 +709,18 @@ namespace TankRig.FX
                 delay = delay + tm.x / Mathf.Max(rate, 0.05f), life = life, slice = slice, bake0 = tm.x, rate = rate,
                 opacity = opacity, fadeIn = fadeIn, fadeOut = fadeOut, drag = drag, windK = windK, rise = rise,
             });
+            if (end >= 0 && top >= 0)
+            {
+                // the end-on card: the same puff seen along the bore (from behind or in front of the gun), upright at the
+                // side-on card's place; the shader shows it when the camera looks along the bore
+                var e = puffs[first];
+                e.p.width = half * at.timing[end].w / Mathf.Max(tm.w, 1e-3f);
+                e.p.extra.x = 3f + 30f;
+                e.p.extra.y = end;
+                e.p.seed = R() * 100f;
+                e.slice = end;
+                puffs.Add(e);
+            }
             if (top < 0) return;
             // the top-down card: the same puff, flat, at its own height (the bake's card height, scaled like the card)
             var q = puffs[first];
@@ -750,7 +800,9 @@ namespace TankRig.FX
                 {
                     q.p.length = at.FrameAt(q.slice, q.bake0 + q.age * q.rate);
                     float fin = q.fadeIn > 0f ? Mathf.Clamp01(q.age / q.fadeIn) : 1f, fout = q.fadeOut > 0f ? Mathf.Clamp01((q.life - q.age) / q.fadeOut) : 1f;
-                    q.p.intensity = q.opacity * fin * fin * (3f - 2f * fin) * fout * fout * (3f - 2f * fout);
+                    // fading in: the opacity; going: dissolved by the shader (age01 = how far: thin parts first, in patches)
+                    q.p.intensity = q.opacity * fin * fin * (3f - 2f * fin);
+                    q.p.age01 = 1f - fout * fout * (3f - 2f * fout);
                 }
                 puffs[i] = q;
             }
@@ -774,14 +826,17 @@ namespace TankRig.FX
                 float back = R() * dt;
                 // a jet: fast and straight down the bore while the pressure lasts, braked by the air; each bit a streak
                 // stretched by its speed, so the bits overlap into one continuous jet (shorter puffs as it slows)
-                Vector3 v = f * boreSmokeSpeed * Mathf.Sqrt(s) * (0.06f + 0.94f * k * k) * (0.9f + 0.2f * R()) + Random.insideUnitSphere * 0.1f;
+                // the gas comes out in uneven gusts: each bit leaves a little off the axis and turns away (else the bits line up
+                // into a ruler-straight line that reads as an effect from some angles), and the air brakes it quickly so the
+                // bits pile up into a plume that swells and drifts
+                Vector3 v = f * boreSmokeSpeed * Mathf.Sqrt(s) * (0.06f + 0.94f * k * k) * (0.85f + 0.3f * R()) + Random.insideUnitSphere * (0.5f + 1.5f * k);
                 Add(new GunFlashFX.Particle
                 {
-                    pos = m.position + f * 0.1f * s + v * back, type = (float)GunFlashFX.PType.BoreJet, axis = -v.normalized,
-                    width = boreSmokeSize * s * (0.8f + 0.4f * R()), grow = 3f + 1.5f * R(),
-                    intensity = Mathf.Min(1f, boreSmokeOpacity * fx.wisp.amount * (0.45f + 0.55f * k) * (0.8f + 0.4f * R())), seed = R() * 100f, life = 1f,
+                    pos = m.position + f * 0.1f * s + v * back + Random.insideUnitSphere * 0.03f * s, type = (float)GunFlashFX.PType.BoreJet, axis = -v.normalized,
+                    width = boreSmokeSize * s * (0.7f + 0.6f * R()), grow = 4f + 2.5f * R(),
+                    intensity = Mathf.Min(1f, 0.85f * boreSmokeOpacity * fx.wisp.amount * (0.45f + 0.55f * k) * (0.7f + 0.6f * R())), seed = R() * 100f, life = 1f,
                     extra = new Vector4(0f, 0f, 0f, boreSmokeStretch)
-                }, 0f, (1.0f + 0.7f * R()), v, 1.6f, 1f, 0.4f);
+                }, 0f, (1.0f + 0.9f * R()) * smokeLifeScale, v, 2.4f, 1f, 0.45f);
             }
         }
 

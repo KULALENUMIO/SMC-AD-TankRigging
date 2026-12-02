@@ -34,6 +34,7 @@ namespace TankRig
 
         Camera cam;
         float yaw, pitch = 12f, shake, fov;
+        bool keyFree;   // C was held last frame
         static Texture2D white;
 
         void Start()
@@ -85,7 +86,14 @@ namespace TankRig
             if (!on && lookBack && target)
             {
                 Transform m = target.muzzle ? target.muzzle : target.gun ? target.gun : target.transform;
-                LookAlong(m.forward);
+                // straight at a far point on the gun's line (not the usual framing a little below it): the camera's aim
+                // point is then where the gun already points, so the turret does not swing when it takes the aim back
+                Vector3 d = m.position + m.forward * 1000f - transform.position;
+                if (d.sqrMagnitude > 1e-4f)
+                {
+                    yaw = Mathf.Atan2(d.x, d.z) * Mathf.Rad2Deg;
+                    pitch = Mathf.Clamp(-Mathf.Asin(Mathf.Clamp(d.normalized.y, -1f, 1f)) * Mathf.Rad2Deg, minPitch, maxPitch);
+                }
             }
         }
 
@@ -94,8 +102,11 @@ namespace TankRig
             if (!target) return;
             float dt = Time.deltaTime;
             var input = TankInput.Read();
-            bool wantFree = freeLookToggle ? (input.freeLookPressed ? !FreeLook : FreeLook) : input.freeLook;
-            if (wantFree != FreeLook) SetFreeLook(wantFree, true);
+            // the key only acts when it changes (held: press / release; toggle: each press), so SetFreeLook from a
+            // script is not undone the next frame by a key that is simply up
+            if (freeLookToggle) { if (input.freeLookPressed) SetFreeLook(!FreeLook, true); }
+            else if (input.freeLook != keyFree) SetFreeLook(input.freeLook, true);
+            keyFree = input.freeLook;
             if (input.unlockCursor)
             {
                 Cursor.lockState = CursorLockMode.None;

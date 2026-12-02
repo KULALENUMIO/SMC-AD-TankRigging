@@ -86,6 +86,7 @@ namespace TankRig
         public float maxElevation = 20f;
         public float reloadTime = 3f;
         [Tooltip("主砲火力（1 = 標準）。反動・のけぞり、砲身の後退量、カメラの揺れ、発砲炎の大きさに比例")] public float gunPower = 1f;
+        [Tooltip("主砲の弾種（初速・空気抵抗・最大距離・装弾筒）。着弾は弾の速さで決まる")] public Sights.AmmoType[] mainGunAmmo = Sights.AmmoType.MainGunWestern();
 
         void Update()
         {

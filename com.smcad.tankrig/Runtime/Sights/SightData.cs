@@ -12,6 +12,15 @@ namespace TankRig.Sights
     }
 
     /// <summary>How the sight's line of sight moves.</summary>
+    /// <summary>What a main-gun round is (its flight and impact look).</summary>
+    public enum ShellKind
+    {
+        [InspectorName("APFSDS（装弾筒付翼安定徹甲弾）")] APFSDS,
+        [InspectorName("HEAT-FS（翼安定対戦車榴弾）")] HEATFS,
+        [InspectorName("HE（榴弾）")] HE,
+        [InspectorName("機銃（照準の距離尺用）")] MachineGun,
+    }
+
     public enum LineOfSight
     {
         [InspectorName("独立安定化（照準線は車体の揺れに関係なく止まる。砲が追いかける）")] Stabilized,
@@ -52,13 +61,48 @@ namespace TankRig.Sights
         [Tooltip("距離尺などに出す短い記号（例: БР, S）")] public string code = "S";
         [Tooltip("砲口初速（m/s）")] public float muzzleVelocity = 1650f;
         [Tooltip("空気抵抗: 1 km 飛ぶごとに失う速さの割合（0.05 = 5 %）")] [Range(0f, 0.9f)] public float velocityLossPerKm = 0.05f;
-        [Tooltip("距離尺の最大距離（m）")] public float maxRange = 4000f;
+        [Tooltip("距離尺の最大距離（m）。主砲の弾はここまで飛ぶ")] public float maxRange = 4000f;
+        [Tooltip("弾の種類（主砲で撃つときの見た目と着弾）")] public ShellKind kind = ShellKind.APFSDS;
+        [Tooltip("装弾筒（サボ）の枚数。砲口を出てすぐ外れて飛び散る（0 = なし）")] [Range(0, 6)] public int sabotPetals = 3;
+        [Tooltip("弾の重さ（kg、装弾筒を除く飛ぶ部分）。着弾の大きさに使う。0 = 種類から（APFSDS 4.6、HEAT-FS 11.4、HE 15）")] public float massKg = 0f;
+        [Tooltip("炸薬（kg）。爆発の大きさ。-1 = 種類から（HEAT-FS 1.0、HE 2.5、APFSDS 0）")] public float explosiveKg = -1f;
+        [Tooltip("曳光: 弾の尾部の曳光剤が淡く光る（実物の APFSDS-T / HEAT-MP-T の T）")] public bool tracer = true;
+        [Tooltip("曳光の色（HDR）")] [ColorUsage(false, true)] public Color tracerColor = new Color(1f, 0.45f, 0.16f);
+        [Tooltip("曳光の明るさ（機関銃の曳光弾 = 1。主砲弾の曳光は小さく淡い）")] [Range(0f, 1f)] public float tracerBrightness = 0.12f;
+        [Tooltip("曳光が燃え尽きる距離（m）")] public float tracerBurnout = 3000f;
 
         public AmmoType() { }
         public AmmoType(string name, string code, float v0, float lossPerKm, float maxRange)
         {
             this.name = name; this.code = code; muzzleVelocity = v0; velocityLossPerKm = lossPerKm; this.maxRange = maxRange;
+            kind = name.StartsWith("APFSDS") ? ShellKind.APFSDS : name.StartsWith("HEAT") ? ShellKind.HEATFS : name.StartsWith("HE") ? ShellKind.HE : ShellKind.MachineGun;
+            sabotPetals = kind == ShellKind.APFSDS ? 3 : 0;
+            tracer = kind == ShellKind.APFSDS || kind == ShellKind.HEATFS;
         }
+
+        public AmmoType Clone() => (AmmoType)MemberwiseClone();
+
+        /// <summary>The flying part's mass (kg): the set value, else typical for the kind.</summary>
+        public float MassKg => massKg > 0f ? massKg : kind switch { ShellKind.APFSDS => 4.6f, ShellKind.HEATFS => 11.4f, ShellKind.HE => 15f, _ => 0.01f };
+        /// <summary>The explosive filling (kg): the set value, else typical for the kind.</summary>
+        public float ExplosiveKg => explosiveKg >= 0f ? explosiveKg : kind switch { ShellKind.HEATFS => 1.0f, ShellKind.HE => 2.5f, _ => 0f };
+
+        /// <summary>Drag constant per metre for the flight (TankBallistics).</summary>
+        public float DragK => RoundSpec.DragFromLoss(velocityLossPerKm);
+
+        /// <summary>The main gun's rounds: APFSDS and HEAT-FS (Western 120 mm, approximate public figures).</summary>
+        public static AmmoType[] MainGunWestern() => new[]
+        {
+            new AmmoType("APFSDS", "S", 1650f, 0.05f, 4000f),
+            new AmmoType("HEAT-FS", "H", 1140f, 0.12f, 3000f) { sabotPetals = 3 },   // M830A1 class: a sub-calibre body in a three-piece sabot
+        };
+
+        /// <summary>The main gun's rounds: APFSDS and HEAT-FS (Soviet / Russian 125 mm, approximate public figures).</summary>
+        public static AmmoType[] MainGunSoviet() => new[]
+        {
+            new AmmoType("APFSDS", "БР", 1700f, 0.05f, 4000f),
+            new AmmoType("HEAT-FS", "КУМ", 905f, 0.12f, 4000f),
+        };
 
         /// <summary>Time of flight (s) to <paramref name="range"/> m, with the speed falling off exponentially.</summary>
         public float TimeOfFlight(float range)
@@ -77,6 +121,7 @@ namespace TankRig.Sights
             return Mathf.Atan(0.5f * 9.81f * t * t / range);
         }
 
+        /// <summary>The fire-control tables of a Western sight (range scales).</summary>
         public static AmmoType[] DefaultWestern() => new[]
         {
             new AmmoType("APFSDS", "S", 1650f, 0.05f, 4000f),

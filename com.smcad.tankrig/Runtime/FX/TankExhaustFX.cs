@@ -50,8 +50,8 @@ namespace TankRig.FX
         float R() => (float)rng.NextDouble();
         TankController controller;
 
-        public Vector3 SunDir => sun ? -sun.transform.forward : Vector3.up;
-        public Color SunLux => sun ? sun.color.linear * sun.intensity * Mathf.CorrelatedColorTemperatureToRGB(sun.useColorTemperature ? sun.colorTemperature : 6500f).linear : Color.white * 100000f;
+        public Vector3 SunDir => FxScene.DirOf(sun ? sun : FxScene.Sun);
+        public Color SunLux => FxScene.LuxOf(sun ? sun : FxScene.Sun);
         public Color Ambient => ambient;
 
         void OnEnable() { if (!sun) sun = FxScene.FindSun(); if (!GunFlashFX.Sources.Contains(this)) GunFlashFX.Sources.Add(this); FindOutlets(); }

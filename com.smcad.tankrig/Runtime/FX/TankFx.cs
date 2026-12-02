@@ -22,6 +22,9 @@ namespace TankRig.FX
     {
         [Tooltip("the tank (empty = the TankController on this object or above)")] public TankController controller;
         [Tooltip("機銃・副砲の発砲（口径で大きさが決まる）")] public bool gunFlashes = true;
+        [Tooltip("曳光弾（飛んでいる曳光弾を、カメラで撮ったような光の筋で。色・割合・燃え尽きは弾のモデル）")] public bool tracers = true;
+        [Tooltip("着弾（弾の重さ・速さ・炸薬で大きさが変わる土煙・土塊・石・爆発・破片・跡。主砲・機関砲・機銃）")] public bool impacts = true;
+        [Tooltip("主砲の砲弾の飛翔（砲弾のモデル・衝撃波・淡い曳光・弾のぶれ・後ろの陽炎・装弾筒・低く飛んだときの地面の土煙の線）")] public bool shells = true;
         [Tooltip("排気（スロットルに応じて。開けたときは黒い煙）")] public bool exhaust = true;
         [Tooltip("土煙と土塊（地面の色）")] public bool dust = true;
         [Tooltip("土煙の量（1 = 撮影向けの濃さ。少ないほど画面を覆う面積が減って軽い。少ない分は少し濃くする）")] [Range(0.2f, 1f)] public float dustAmount = 0.5f;
@@ -90,7 +93,10 @@ namespace TankRig.FX
             {
                 AddParts();
                 if (installPass) EnsurePass(flashMaterial);
+                if (tracers) TracerFX.Ensure();
+                if (impacts) ImpactFX.Ensure();
                 if (mainGunBlast) SetupMainGun();
+                if (shells) SetupShells();
                 if (ruts) SetupRuts();
             }
             Subscribe();
@@ -171,6 +177,18 @@ namespace TankRig.FX
         }
 
         /// <summary>The ruts under this tank's tracks (the ground's materials are swapped while it runs).</summary>
+        ShellFX shellFx;
+        /// <summary>The main gun's shells in flight (per tank: they need this tank's gun material and ground dust).</summary>
+        void SetupShells()
+        {
+            if (!controller) return;
+            if (!shellFx) shellFx = gameObject.AddComponent<ShellFX>();
+            shellFx.hideFlags = HideFlags.DontSave;
+            shellFx.controller = controller;
+            shellFx.mainGun = mainFx;
+        }
+        public ShellFX Shells => shellFx;
+
         void SetupRuts()
         {
             if (rutsFx) return;
@@ -203,9 +221,11 @@ namespace TankRig.FX
         void OnDisable()
         {
             Unsubscribe();
-            if (controller) { controller.externalGunFlashes = false; controller.externalExhaust = false; controller.externalMainGun = false; }
+            if (controller) { controller.externalGunFlashes = false; controller.externalExhaust = false; controller.externalMainGun = false; controller.externalTracers = false; controller.externalImpacts = false; }
             if (blastPool) { foreach (var sl in blastPool.Slots) if (sl) Destroy(sl.gameObject); Destroy(blastPool.gameObject); }   // the shots and the pool
             if (mainFx) Destroy(mainFx);
+            if (shellFx) Destroy(shellFx);
+            shellFx = null;
             if (rutsFx) Destroy(rutsFx);
             blastPool = null; mainFx = null; rutsFx = null;
         }
@@ -263,7 +283,9 @@ namespace TankRig.FX
         /// <summary>Switches the parts on / off and tells the controller which built-in effects to leave out.</summary>
         public void Apply()
         {
-            if (controller) { controller.externalGunFlashes = gunFlashes; controller.externalExhaust = exhaust && Exhaust; controller.externalMainGun = blastPool || mainFx; }
+            if (controller) { controller.externalGunFlashes = gunFlashes; controller.externalExhaust = exhaust && Exhaust; controller.externalMainGun = blastPool || mainFx; controller.externalTracers = tracers && Application.isPlaying; controller.externalImpacts = impacts && Application.isPlaying; }
+            if (tracers && Application.isPlaying) TracerFX.Ensure();
+            if (impacts && Application.isPlaying) ImpactFX.Ensure();
             if (Exhaust) Exhaust.enabled = exhaust;
             if (Dust) { Dust.enabled = dust; Dust.amountScale = dustAmount; }
             if (Spill) Spill.enabled = trackSpill;

@@ -1,0 +1,344 @@
+// A high-explosive shell bursting on dry soil (GroundBurstSim): one GPU grid sitting on the ground (y = 0 is the
+// ground, the burst at x = z = 0). Incompressible air with an expansion source for the detonation products, buoyancy
+// (hot gas up, dust-laden air down), vorticity confinement and curl-noise turbulence; MacCormack advection.
+//   S: x products (dark, sooty gas)  y temperature (0 ambient, > 1 glowing)  z -  w soot fraction
+//   D: x fine dust (the soil's colour, light)  y coarse dust / soil (darker, settles fast)
+//   V: xyz velocity (m/s)
+// Sources follow the stages of a surface burst (see VFX_Research/BURST_SIM.md): the products expanding as the
+// fireball, the crater's ejecta thrown up an inverted cone, the blast wave lifting a skirt of dust off the ground,
+// clods (Splat: particles from the CPU) drawing streaks of soil. Light / Preview: a lit look for checking the sim.
+#pragma kernel Clear
+#pragma kernel CurlK
+#pragma kernel Forces
+#pragma kernel Sources
+#pragma kernel Splat
+#pragma kernel Divergence
+#pragma kernel Jacobi
+#pragma kernel Project
+#pragma kernel AdvectSL
+#pragma kernel AdvectMC
+#pragma kernel Light
+#pragma kernel Preview
+
+#include "MBNoise.hlsl"
+
+int3 _Res;
+float _H;            // cell size (m)
+float3 _Min;         // grid min corner (m, burst on the ground at the origin)
+float _Dt, _Time;
+SamplerState sampler_linear_clamp;
+
+RWTexture3D<float4> _VRW, _SRW, _DRW;
+RWTexture3D<float4> _VOut, _SOut, _DOut, _CurlOut;
+RWTexture3D<float> _ExpRW, _DivOut, _POut, _LightOut;
+Texture3D<float4> _V, _S, _D, _Curl, _QIn, _QHat, _QRev, _QOld;
+Texture3D<float> _P, _Exp, _LightIn;
+RWTexture3D<float4> _QOut;
+
+float3 Pos(uint3 id) { return _Min + (float3(id) + 0.5) * _H; }
+float3 Uvw(float3 p) { return (p - _Min) / (float3(_Res) * _H); }
+bool Inside(int3 c) { return all(c >= 0) && all(c < _Res); }
+
+// ------------------------------------------------------------------ clear
+[numthreads(8, 8, 8)]
+void Clear(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint3)_Res)) return;
+    _VOut[id] = 0; _SOut[id] = 0; _DOut[id] = 0; _ExpRW[id] = 0; _POut[id] = 0;
+}
+
+// ------------------------------------------------------------------ vorticity
+float4 VAt(int3 c) { c = clamp(c, 0, _Res - 1); return _V[c]; }
+[numthreads(8, 8, 8)]
+void CurlK(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint3)_Res)) return;
+    int3 c = id;
+    float3 dx = (VAt(c + int3(1, 0, 0)).xyz - VAt(c - int3(1, 0, 0)).xyz) / (2 * _H);
+    float3 dy = (VAt(c + int3(0, 1, 0)).xyz - VAt(c - int3(0, 1, 0)).xyz) / (2 * _H);
+    float3 dz = (VAt(c + int3(0, 0, 1)).xyz - VAt(c - int3(0, 0, 1)).xyz) / (2 * _H);
+    float3 w = float3(dy.z - dz.y, dz.x - dx.z, dx.y - dy.x);
+    _CurlOut[id] = float4(w, length(w));
+}
+
+// ------------------------------------------------------------------ forces
+float _Buoy;         // m/s^2 per unit temperature
+float _DustWeight;   // m/s^2 per unit dust density (laden air sinks)
+float _Vort, _Turb, _TurbSize, _Drag;
+float3 _Wind;
+float CurlMag(int3 c) { c = clamp(c, 0, _Res - 1); return _Curl[c].w; }
+[numthreads(8, 8, 8)]
+void Forces(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint3)_Res)) return;
+    int3 c = id;
+    float3 v = _VRW[id].xyz;
+    float4 s = _S[id], d = _D[id];
+    float load = d.x + 2.0 * d.y;
+    float stuff = saturate(s.x + d.x + d.y);
+    // buoyancy: the hot products rise, air thick with soil falls back (the ejecta curtain collapses into the surge);
+    // the heavy air never falls faster than gravity
+    v.y += _Dt * (_Buoy * min(s.y, 4.0) - min(_DustWeight * load / (1.0 + 0.3 * load), 9.0));
+    // vorticity confinement where there is something to see
+    float3 g = float3(CurlMag(c + int3(1, 0, 0)) - CurlMag(c - int3(1, 0, 0)), CurlMag(c + int3(0, 1, 0)) - CurlMag(c - int3(0, 1, 0)), CurlMag(c + int3(0, 0, 1)) - CurlMag(c - int3(0, 0, 1)));
+    float gl = length(g);
+    if (gl > 1e-5) v += _Dt * _Vort * _H * cross(g / gl, _Curl[id].xyz) * stuff;
+    // turbulence: curl noise, strongest in the young cloud
+    float3 p = Pos(id);
+    v += _Dt * _Turb * stuff * MBCurlNoise(p / max(_TurbSize, 0.1) + float3(0, -_Time * 0.6, _Time * 0.3));   // (signed, divergence-free)
+    // the still air round it, and a little wind
+    v += (_Wind - v) * (1.0 - exp(-_Drag * _Dt));
+    if (id.y == 0) v.y = max(v.y, 0.0);
+    // (no runaway: nothing in a burst moves faster than this once the products are out)
+    float sp = length(v);
+    if (sp > 600.0) v *= 600.0 / sp;
+    if (any(isnan(v))) v = 0;
+    _VRW[id] = float4(v, 0);
+}
+
+// ------------------------------------------------------------------ sources (the burst's stages)
+float _ExpRate, _ExpRadius;                     // expansion (1/s) inside the products' pocket (radius m), 0 when over
+float _ProdRate, _ProdTemp, _Soot;              // products added (1/s), their temperature, soot fraction
+float4 _Ejecta;                                 // x on (rate 1/s), y crater radius (m), z speed at the axis (m/s), w speed at the rim
+float4 _Ejecta2;                                // x cone angle at the axis (rad), y at the rim, z fine share, w layer height (m)
+float4 _Surge;                                  // x shock radius (m), y ring width (m), z dust rate (1/s), w outward speed (m/s)
+float4 _Surge2;                                 // x lift speed (m/s), y last radius (m), z layer height (m), w -
+float _Cool, _CoolHot;                          // temperature decay (1/s): slow, and fast while glowing (radiation)
+float _CoarseSink;                              // coarse soil lying on the ground goes into it (1/s)
+[numthreads(8, 8, 8)]
+void Sources(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint3)_Res)) return;
+    float3 p = Pos(id);
+    float r = length(p), rh = length(p.xz);
+    float4 v = _VRW[id], s = _SRW[id], d = _DRW[id];
+    float e = 0.0;
+    // 1 the products: expanding from the charge's pocket (the fireball), hot, black with soot
+    if (_ExpRate > 0.0 && r < _ExpRadius)
+    {
+        float w = smoothstep(_ExpRadius, _ExpRadius * 0.6, r);
+        e = _ExpRate * w;
+        s.x += _ProdRate * w * _Dt;
+        s.y = max(s.y, _ProdTemp * w);
+        s.w = lerp(s.w, _Soot, w);
+    }
+    // 2 the crater's ejecta: soil thrown up an inverted cone, steep near the axis and fast, flatter and slower at the rim
+    if (_Ejecta.x > 0.0 && rh < _Ejecta.y && p.y < _Ejecta2.w)
+    {
+        float q = rh / _Ejecta.y;
+        float ang = lerp(_Ejecta2.x, _Ejecta2.y, q);
+        float2 dirH = rh > 1e-4 ? p.xz / rh : float2(0, 0);
+        float3 dir = float3(dirH.x * sin(ang), cos(ang), dirH.y * sin(ang));
+        float sp = lerp(_Ejecta.z, _Ejecta.w, q) * (0.75 + 0.5 * MBNoise(p * 2.3 + _Time * 40.0));   // lumpy: the soil is not even
+        float w = smoothstep(1.0, 0.7, q) * smoothstep(_Ejecta2.w, 0.0, p.y);
+        v.xyz = lerp(v.xyz, dir * sp, saturate(w * 0.8));
+        d.y += _Ejecta.x * w * (1.0 - _Ejecta2.z) * _Dt;
+        d.x += _Ejecta.x * w * _Ejecta2.z * _Dt;
+    }
+    // 3 the blast wave running out over the ground lifts a skirt of fine dust behind it
+    if (_Surge.z > 0.0 && p.y < _Surge2.z && _Surge.x < _Surge2.y)
+    {
+        float band = 1.0 - saturate(abs(rh - (_Surge.x - _Surge.y * 0.5)) / (_Surge.y * 0.5));
+        if (band > 0.0)
+        {
+            float w = band * smoothstep(_Surge2.z, 0.0, p.y) * (0.7 + 0.6 * MBNoise(float3(p.xz * 0.7, 3.1)));
+            float2 dirH = rh > 1e-4 ? p.xz / rh : float2(0, 0);
+            float fall = saturate(1.0 - _Surge.x / _Surge2.y);
+            d.x += _Surge.z * w * fall * _Dt;
+            v.xyz = lerp(v.xyz, float3(dirH.x * _Surge.w, _Surge2.x, dirH.y * _Surge.w) * fall, saturate(w * 0.5));
+        }
+    }
+    // cooling: fast while glowing (radiation), then slowly
+    s.y *= exp(-_Dt * (_Cool + _CoolHot * saturate(s.y - 0.8)));
+    // coarse soil that came down onto the ground stays there
+    if (id.y < 2) d.y *= exp(-_Dt * _CoarseSink);
+    s = any(isnan(s)) ? 0 : min(s, float4(30, 8, 1, 1));
+    d = any(isnan(d)) ? 0 : min(max(d, 0), 40);
+    _VRW[id] = v; _SRW[id] = s; _DRW[id] = d;
+    _ExpRW[id] = e;
+}
+
+// ------------------------------------------------------------------ clods: streaks of soil (CPU particles splatted)
+struct Clod { float3 pos; float amount; float3 vel; float radius; };
+StructuredBuffer<Clod> _Clods;
+int _ClodCount;
+[numthreads(64, 1, 1)]
+void Splat(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x >= _ClodCount) return;
+    Clod k = _Clods[id.x];
+    if (k.amount <= 0.0) return;
+    float3 g = (k.pos - _Min) / _H - 0.5;
+    int3 c0 = (int3)floor(g);
+    int rr = max(1, (int)ceil(k.radius / _H));
+    for (int z = -rr; z <= rr + 1; z++)
+        for (int y = -rr; y <= rr + 1; y++)
+            for (int x = -rr; x <= rr + 1; x++)
+            {
+                int3 c = c0 + int3(x, y, z);
+                if (!Inside(c)) continue;
+                float dist = length((float3(c) + 0.5) * _H + _Min - k.pos);
+                float w = saturate(1.0 - dist / max(k.radius, _H));
+                if (w <= 0.0) continue;
+                float4 d = _DRW[c];
+                d.y += k.amount * w * _Dt;
+                d.x += k.amount * 0.08 * w * _Dt;   // (mostly coarse soil: dark streaks, not pale ones)
+                _DRW[c] = d;
+                float4 v = _VRW[c];
+                v.xyz = lerp(v.xyz, k.vel, w * 0.35);   // the clod drags the air along: its trail
+                _VRW[c] = v;
+            }
+}
+
+// ------------------------------------------------------------------ pressure projection
+float PAt(int3 c, float pc)
+{
+    if (c.y < 0) return pc;                       // the ground: no flow through it
+    if (any(c < 0) || any(c >= _Res)) return 0.0; // open air round the box
+    return _P[c];
+}
+[numthreads(8, 8, 8)]
+void Divergence(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint3)_Res)) return;
+    int3 c = id;
+    float vxp = VAt(c + int3(1, 0, 0)).x, vxm = VAt(c - int3(1, 0, 0)).x;
+    float vyp = VAt(c + int3(0, 1, 0)).y, vym = c.y == 0 ? -_V[c].y : VAt(c - int3(0, 1, 0)).y;
+    float vzp = VAt(c + int3(0, 0, 1)).z, vzm = VAt(c - int3(0, 0, 1)).z;
+    float div = (vxp - vxm + vyp - vym + vzp - vzm) / (2 * _H);
+    _DivOut[id] = div - _Exp[id];
+    _POut[id] = 0;
+}
+Texture3D<float> _DivIn;
+[numthreads(8, 8, 8)]
+void Jacobi(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint3)_Res)) return;
+    int3 c = id;
+    float pc = _P[c];
+    float sum = PAt(c + int3(1, 0, 0), pc) + PAt(c - int3(1, 0, 0), pc) + PAt(c + int3(0, 1, 0), pc) + PAt(c - int3(0, 1, 0), pc)
+              + PAt(c + int3(0, 0, 1), pc) + PAt(c - int3(0, 0, 1), pc);
+    _POut[id] = (sum - _DivIn[c] * _H * _H) / 6.0;
+}
+[numthreads(8, 8, 8)]
+void Project(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint3)_Res)) return;
+    int3 c = id;
+    float pc = _P[c];
+    float3 grad = float3(PAt(c + int3(1, 0, 0), pc) - PAt(c - int3(1, 0, 0), pc), PAt(c + int3(0, 1, 0), pc) - PAt(c - int3(0, 1, 0), pc),
+                         PAt(c + int3(0, 0, 1), pc) - PAt(c - int3(0, 0, 1), pc)) / (2 * _H);
+    float4 v = _VRW[id];
+    v.xyz -= grad;
+    if (id.y == 0) v.y = max(v.y, 0.0);
+    _VRW[id] = v;
+}
+
+// ------------------------------------------------------------------ advection (semi-Lagrangian, MacCormack corrected)
+float3 _Settle;      // extra fall speed of the advected field's channels: x for .x, y for .y (dust settling), z unused
+float4 QSample(Texture3D<float4> q, float3 p) { return q.SampleLevel(sampler_linear_clamp, Uvw(p), 0); }
+float3 Vel(float3 p) { return _V.SampleLevel(sampler_linear_clamp, Uvw(p), 0).xyz; }
+[numthreads(8, 8, 8)]
+void AdvectSL(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint3)_Res)) return;
+    float3 p = Pos(id);
+    // _Dt > 0: back along the flow (the forward step); < 0: forward (the reverse step for MacCormack)
+    float3 v = Vel(p);
+    float3 back = p - _Dt * v;
+    float4 q = QSample(_QIn, back);
+    // settling: each channel also comes from a little above
+    if (_Settle.x != 0.0 || _Settle.y != 0.0)
+    {
+        float4 qa = QSample(_QIn, back + float3(0, _Dt * _Settle.x, 0)), qb = QSample(_QIn, back + float3(0, _Dt * _Settle.y, 0));
+        q.x = qa.x; q.y = qb.y;
+    }
+    // air coming in from outside the box is clean and still (else the edge's dust is copied in again and again)
+    float3 ub = Uvw(back);
+    if (ub.x < 0 || ub.x > 1 || ub.z < 0 || ub.z > 1 || ub.y > 1) q = 0;
+    _QOut[id] = q;
+}
+[numthreads(8, 8, 8)]
+void AdvectMC(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint3)_Res)) return;
+    float3 p = Pos(id);
+    float4 old = _QOld[id], hat = _QHat[id], rev = _QRev[id];
+    float4 q = hat + 0.5 * (old - rev);
+    // clamp to the values round where it came from (no new extremes)
+    float3 back = p - _Dt * Vel(p);
+    float3 g = (back - _Min) / _H - 0.5;
+    int3 c0 = (int3)floor(g);
+    float4 lo = 1e9, hi = -1e9;
+    for (int k = 0; k < 8; k++)
+    {
+        int3 c = clamp(c0 + int3(k & 1, (k >> 1) & 1, k >> 2), 0, _Res - 1);
+        float4 n = _QOld[c];
+        lo = min(lo, n); hi = max(hi, n);
+    }
+    q = clamp(q, lo, hi);
+    float3 ub = Uvw(back);
+    if (ub.x < 0 || ub.x > 1 || ub.z < 0 || ub.z > 1 || ub.y > 1) q = 0;
+    _QOut[id] = q;
+}
+
+// ------------------------------------------------------------------ look (checking the sim)
+float3 _SunDir;      // toward the sun (grid axes = world axes)
+float4 _Sigma;       // x products, y fine dust, z coarse dust, w steps of the light march
+[numthreads(8, 8, 8)]
+void Light(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint3)_Res)) return;
+    float3 p = Pos(id);
+    float tau = 0.0;
+    int n = (int)_Sigma.w;
+    for (int k = 1; k <= n; k++)
+    {
+        float3 q = p + _SunDir * (k * _H * 1.5);
+        float3 u = Uvw(q);
+        if (any(u < 0) || any(u > 1)) break;
+        float4 s = _S.SampleLevel(sampler_linear_clamp, u, 0), d = _D.SampleLevel(sampler_linear_clamp, u, 0);
+        tau += (_Sigma.x * s.x + _Sigma.y * d.x + _Sigma.z * d.y) * _H * 1.5;
+    }
+    _LightOut[id] = exp(-tau);
+}
+
+float4 _ViewO, _ViewU, _ViewV, _ViewW;   // ortho view: centre, axes scaled by half extents
+int _ViewRes, _ViewSteps;
+float4 _SunLux, _Amb;                    // radiance of the sun (x phase scale), sky ambient
+float4 _DustCol, _SoilCol;               // fine dust and coarse soil albedo
+float _FlameRad;                         // nits at full temperature
+RWTexture2D<float4> _ViewOut;
+[numthreads(8, 8, 1)]
+void Preview(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_ViewRes || id.y >= (uint)_ViewRes) return;
+    float2 uv = (id.xy + 0.5) / _ViewRes * 2.0 - 1.0;
+    float3 base = _ViewO.xyz + _ViewU.xyz * uv.x + _ViewV.xyz * uv.y;
+    float ds = 2.0 * length(_ViewW.xyz) / _ViewSteps;
+    float3 wdir = normalize(_ViewW.xyz);
+    float T = 1.0; float3 L = 0;
+    float cosT = dot(-wdir, _SunDir);
+    float g = 0.4, phase = (1 - g * g) / pow(1 + g * g - 2 * g * cosT, 1.5) / (4 * 3.14159);
+    for (int k = 0; k < _ViewSteps; k++)
+    {
+        float3 P = base + _ViewW.xyz * (((k + 0.5) / _ViewSteps) * 2.0 - 1.0);
+        float3 u = Uvw(P);
+        if (any(u < 0) || any(u > 1) || P.y < 0) continue;
+        float4 s = _S.SampleLevel(sampler_linear_clamp, u, 0), d = _D.SampleLevel(sampler_linear_clamp, u, 0);
+        float sp = _Sigma.x * s.x, sf = _Sigma.y * d.x, sc = _Sigma.z * d.y;
+        float sig = sp + sf + sc;
+        float heat = saturate((s.y - 0.7) / 3.0);
+        float emis = _FlameRad * pow(heat, 2.0);
+        if (sig <= 1e-5 && emis <= 0) continue;
+        float3 alb = (sp * lerp(0.35, 0.05, s.w) + sf * _DustCol.rgb + sc * _SoilCol.rgb) / max(sig, 1e-5);
+        float tl = _LightIn.SampleLevel(sampler_linear_clamp, u, 0);
+        float3 lit = alb * (_SunLux.rgb * tl * phase * 4.0 + _Amb.rgb * (0.35 + 0.65 * tl));
+        float3 glow = emis * float3(1.0, 0.55, 0.2) * heat + emis * float3(0.3, 0.3, 0.25) * heat * heat;
+        float a = 1.0 - exp(-sig * ds);
+        L += T * (lit * a + glow * ds * (sig > 0 ? 1 : 0.3));
+        T *= 1.0 - a;
+        if (T < 0.003) break;
+    }
+    _ViewOut[id.xy] = float4(L, 1.0 - T);
+}

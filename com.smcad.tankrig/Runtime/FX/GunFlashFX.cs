@@ -124,6 +124,28 @@ namespace TankRig.FX
     /// <summary>The scene's sun for the particle lighting (RenderSettings.sun, else the brightest directional light).</summary>
     public static class FxScene
     {
+        static Light cached; static int lastSearch = -1000;
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+        static void ResetStatics() { cached = null; lastSearch = -1000; }   // (play sessions without a domain reload)
+        /// <summary>The sun, looked for again while there is none (a source made before the scene's light was there kept
+        /// none and lit every particle from straight above in white - and the pass takes the light from the first source).
+        /// Searched at most every 30 frames.</summary>
+        public static Light Sun
+        {
+            get
+            {
+                if (cached && cached.isActiveAndEnabled) return cached;
+                if (Time.frameCount - lastSearch < 30 && Time.frameCount >= lastSearch && lastSearch >= 0 && !RenderSettings.sun) return cached;
+                lastSearch = Time.frameCount;
+                cached = FindSun();
+                return cached;
+            }
+        }
+        /// <summary>Toward the sun (straight up when there is none).</summary>
+        public static Vector3 DirOf(Light s) => s ? -s.transform.forward : Vector3.up;
+        /// <summary>The sun's illuminance as an RGB (lux).</summary>
+        public static Color LuxOf(Light s) => s ? s.color.linear * s.intensity * Mathf.CorrelatedColorTemperatureToRGB(s.useColorTemperature ? s.colorTemperature : 6500f).linear : Color.white * 100000f;
+
         public static Light FindSun()
         {
             if (RenderSettings.sun) return RenderSettings.sun;
@@ -163,7 +185,7 @@ namespace TankRig.FX
         public bool autoAdvance = true;
 
         // ---- particles (shared layout with GunFlash.shader)
-        public enum PType { Core = 0, Cone = 1, Jet = 2, Disc = 3, Fire = 4, Smoke = 5, Spark = 6, Exhaust = 7, Dust = 8, Grain = 9, Sprite = 10, Mud = 11, BoreJet = 12 }
+        public enum PType { Core = 0, Cone = 1, Jet = 2, Disc = 3, Fire = 4, Smoke = 5, Spark = 6, Exhaust = 7, Dust = 8, Grain = 9, Sprite = 10, Mud = 11, BoreJet = 12, Tracer = 13, Shell = 14, ShellHaze = 15, Shock = 16 }
         public struct Particle
         {
             public Vector3 pos; public float type;
@@ -348,8 +370,8 @@ namespace TankRig.FX
             return n;
         }
 
-        public Vector3 SunDir => sun ? -sun.transform.forward : Vector3.up;
-        public Color SunLux => sun ? sun.color.linear * sun.intensity * Mathf.CorrelatedColorTemperatureToRGB(sun.useColorTemperature ? sun.colorTemperature : 6500f).linear : Color.white * 100000f;
+        public Vector3 SunDir => FxScene.DirOf(sun ? sun : FxScene.Sun);
+        public Color SunLux => FxScene.LuxOf(sun ? sun : FxScene.Sun);
 
         void Update()
         {

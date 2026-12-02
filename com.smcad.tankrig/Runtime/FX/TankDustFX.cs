@@ -71,8 +71,8 @@ namespace TankRig.FX
         System.Random rng = new System.Random(99);
         float R() => (float)rng.NextDouble();
 
-        public Vector3 SunDir => sun ? -sun.transform.forward : Vector3.up;
-        public Color SunLux => sun ? sun.color.linear * sun.intensity * Mathf.CorrelatedColorTemperatureToRGB(sun.useColorTemperature ? sun.colorTemperature : 6500f).linear : Color.white * 100000f;
+        public Vector3 SunDir => FxScene.DirOf(sun ? sun : FxScene.Sun);
+        public Color SunLux => FxScene.LuxOf(sun ? sun : FxScene.Sun);
         public Color Ambient => ambient;
         public Color DustColor => dustColor;
 
@@ -155,7 +155,7 @@ namespace TankRig.FX
 
         float GroundY(Vector3 p, Transform ignore)
         {
-            var ter = Terrain.activeTerrain;
+            var ter = GroundLook.TerrainAt(p);
             if (ter) return ter.SampleHeight(p) + ter.transform.position.y;
             float best = float.MaxValue, y = p.y - 0.2f;
             int hits = Physics.RaycastNonAlloc(p + Vector3.up * 1.5f, Vector3.down, GroundLook.Hits, 6f, ~0, QueryTriggerInteraction.Ignore);   // no garbage per frame
@@ -250,7 +250,8 @@ namespace TankRig.FX
                     parts.Add(new GunFlashFX.Particle
                     {
                         pos = p, type = 8f, axis = new Vector3(dustColor.r, dustColor.g, dustColor.b),
-                        width = size * (0.6f + 0.8f * R()), life = life * (0.6f + 0.8f * R()), intensity = Mathf.Min(opacity * Mathf.Lerp(1f, 1.5f, 1f - amountScale) * (0.5f + R()), 1f),
+                        width = size * (0.6f + 1.2f * R() * R()), life = life * (0.6f + 0.8f * R()),   // (width: a few big, many small)
+                        intensity = Mathf.Min(opacity * Mathf.Lerp(1f, 1.5f, 1f - amountScale) * (0.5f + R()), 1f),
                         vel = v0, seed = R() * 100f, grow = grow * (0.6f + 0.8f * R()), drag = 1.5f
                     });
                 }

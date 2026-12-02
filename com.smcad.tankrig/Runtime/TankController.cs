@@ -96,7 +96,10 @@ namespace TankRig
         [Tooltip("砲身の後退量の上限（m）")] public float maxRecoilDistance = 0.8f;
         [Tooltip("砲身が元の位置に戻る速さ")] public float recoilReturn = 3.5f;
         [HideInInspector] public float machineGunInterval = 0.08f;
-        [Tooltip("主砲の射程（m）")] public float range = 1500f;
+        [Tooltip("主砲の射程（m）: 撃つ前に見通す距離（GunShot.hit）。弾そのものは弾種の最大距離まで飛ぶ")] public float range = 1500f;
+        [Tooltip("主砲の弾種（1〜 のキーで選ぶ）。初速・空気抵抗で本当に飛び、着弾は弾の速さで決まる")] public Sights.AmmoType[] mainGunAmmo = Sights.AmmoType.MainGunWestern();
+        [Tooltip("いま込めている弾種（mainGunAmmo の番号）")] public int mainAmmoIndex;
+        [Tooltip("射撃統制: 照準点までの距離と弾種から、弾の落ちる分だけ砲を上に向ける")] public bool fireControl = true;
         [Tooltip("主砲の発砲光の明るさ（ルーメン、HDRP）")] public float muzzleLightIntensity = 800000f;
 
         [Header("機銃（いくつでも）")]
@@ -111,6 +114,10 @@ namespace TankRig
         public ParticleSystem[] exhaustSmoke = new ParticleSystem[0];
         /// <summary>Set by a replacement effect (TankFx): the built-in machine-gun / secondary-gun flashes stay off. Not serialized.</summary>
         [System.NonSerialized] public bool externalGunFlashes;
+        /// <summary>Tracers are drawn elsewhere (TankFx): the built-in tracer particles stay off.</summary>
+        [System.NonSerialized] public bool externalTracers;
+        /// <summary>Impacts are drawn elsewhere (TankFx / ImpactFX): the built-in hit particles stay off.</summary>
+        [System.NonSerialized] public bool externalImpacts;
         /// <summary>Set by a replacement effect (TankFx): the built-in exhaust smoke stays off. Not serialized.</summary>
         [System.NonSerialized] public bool externalExhaust;
         /// <summary>Set by a replacement effect (TankFx): the built-in main-gun flash, smoke and light stay off. Not serialized.</summary>
@@ -772,7 +779,9 @@ namespace TankRig
                 Vector3 axisW = parent.TransformDirection(turretRest * turretAxisLocal).normalized;
                 Vector3 a = Vector3.ProjectOnPlane(parent.TransformDirection(turretRestForward), axisW);
                 Vector3 b = Vector3.ProjectOnPlane(AimPoint - turret.position, axisW);
-                if (a.sqrMagnitude > 1e-6f && b.sqrMagnitude > 1e-6f)
+                // held (free look): the angle stays exactly as it is - re-aiming at a point out along the muzzle would creep
+                // round by the muzzle's offset from the turret's axis every frame
+                if (!holdTurret && a.sqrMagnitude > 1e-6f && b.sqrMagnitude > 1e-6f)
                     turretAngle = Mathf.MoveTowardsAngle(turretAngle, Vector3.SignedAngle(a, b, axisW), traverseSpeed * dt);
                 turret.localRotation = turretRest * Quaternion.AngleAxis(turretAngle, turretAxisLocal);
             }
@@ -783,9 +792,14 @@ namespace TankRig
                 Vector3 axisW = parent.TransformDirection(gunRest * gunAxisLocal).normalized;
                 Vector3 a = Vector3.ProjectOnPlane(parent.TransformDirection(gunRestForward), axisW);
                 Vector3 b = Vector3.ProjectOnPlane(AimPoint - gun.position, axisW);
-                if (a.sqrMagnitude > 1e-6f && b.sqrMagnitude > 1e-6f)
+                if (!holdTurret && a.sqrMagnitude > 1e-6f && b.sqrMagnitude > 1e-6f)
                 {
-                    float targetElev = Mathf.Clamp(Vector3.SignedAngle(a, b, axisW) * elevSign, minElevation, maxElevation);
+                    // fire control: the round drops, so the gun points that much above the aim point (not while the
+                    // turret is held: its aim point is the gun's own line)
+                    var ammo = CurrentAmmo;
+                    SuperelevationDeg = fireControl && !holdTurret && ammo != null
+                        ? ammo.Superelevation(Mathf.Min(Vector3.Distance(gun.position, AimPoint), ammo.maxRange)) * Mathf.Rad2Deg : 0f;
+                    float targetElev = Mathf.Clamp(Vector3.SignedAngle(a, b, axisW) * elevSign + SuperelevationDeg, minElevation, maxElevation);
                     gunAngle = Mathf.MoveTowards(gunAngle, targetElev, elevationSpeed * dt);
                 }
                 gun.localRotation = gunRest * Quaternion.AngleAxis(gunAngle * elevSign, gunAxisLocal);
@@ -813,6 +827,7 @@ namespace TankRig
         void Weapons(TankInputState input, float dt)
         {
             reloadTimer = Mathf.Max(0f, reloadTimer - dt);
+            if (input.ammoSelect > 0 && mainGunAmmo != null && input.ammoSelect <= mainGunAmmo.Length) mainAmmoIndex = input.ammoSelect - 1;
             if (input.fireMain && reloadTimer <= 0f) FireMain();
             TickSecondaryWeapons(input, dt);
         }
@@ -829,13 +844,25 @@ namespace TankRig
             Transform m = muzzle ? muzzle : gun ? gun : transform;
             Kick(m, p);
             bool didHit = TankPhysics.Raycast(m.position, m.forward, range, groundMask, transform, out RaycastHit hit);
-            if (didHit && builtInEffects)
-            {
-                Emit(impactDust, hit.point, 30);
-                Emit(impactSparks, hit.point, 20);
-            }
+            // the shell itself flies (TankBallistics) and lands when its speed says so (OnRoundImpact)
+            var ammo = CurrentAmmo;
+            if (ammo != null)
+                TankBallistics.Fire(new RoundLaunch
+                {
+                    position = m.position, direction = m.forward, speed = ammo.muzzleVelocity, dragK = ammo.DragK,
+                    maxDistance = Mathf.Max(ammo.maxRange, 100f), source = RoundSource.MainGun, owner = this, ignore = transform,
+                    mask = groundMask, ammo = ammo, inheritVelocity = OwnVelocity(m.position),
+                });
             GunFired?.Invoke(this, new GunShot { muzzle = m, power = p, hit = didHit, hitInfo = hit });
         }
+
+        /// <summary>The loaded main-gun round (null when the tank has none).</summary>
+        public Sights.AmmoType CurrentAmmo => mainGunAmmo != null && mainGunAmmo.Length > 0 ? mainGunAmmo[Mathf.Clamp(mainAmmoIndex, 0, mainGunAmmo.Length - 1)] : null;
+        /// <summary>How far the fire control raises the gun above the aim point now (degrees).</summary>
+        public float SuperelevationDeg { get; private set; }
+
+        /// <summary>The tank's own velocity at a point (a round fired on the move keeps it).</summary>
+        Vector3 OwnVelocity(Vector3 at) => physics && rb ? rb.GetPointVelocity(at) : Vector3.zero;
 
         /// <summary>Recoil of a gun of power <paramref name="p"/> fired from <paramref name="m"/> (hull impulse, or the sway springs).</summary>
         void Kick(Transform m, float p)

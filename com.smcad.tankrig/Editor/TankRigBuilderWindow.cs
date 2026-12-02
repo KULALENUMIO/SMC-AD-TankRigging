@@ -45,7 +45,7 @@ namespace TankRig.Editor
         [SerializeField] Page page = Page.Tracks;
         [SerializeField] TankRigBuilder.PointKind pointSel;
         Vector2 scroll;
-        bool createGround = true, setupCamera = true, linkDetails, showArms = true;
+        bool setupCamera = true, linkDetails, showArms = true;
         bool trackFiles, trackNudge, finishOptions;
         float suspensionPreview;
         Target? placing;
@@ -307,6 +307,9 @@ namespace TankRig.Editor
             else if (!setup.barrel) EditorGUILayout.HelpBox("砲身なし: 発砲しても砲身は後退しません。", MessageType.None);
 
             EditorGUILayout.Space(4f);
+            TankRigTurretRingSetup.DrawRingControls(setup);
+
+            EditorGUILayout.Space(4f);
             EditorGUI.BeginChangeCheck();
             float bs = EditorGUILayout.FloatField(new GUIContent("ブロックの大きさ（m）", "スナップ・三面図のグリッドの単位。Scrap Mechanic のブロック 1 個 = 0.25 m"), setup.blockSize);
             if (EditorGUI.EndChangeCheck())
@@ -314,6 +317,7 @@ namespace TankRig.Editor
                 Undo.RecordObject(setup, "ブロックの大きさ");
                 setup.blockSize = Mathf.Max(0.01f, bs);
                 TankRigBuilder.ResetGrid(setup);
+                if (setup.TryGetComponent<TurretRing>(out var ringB) && ringB.isActiveAndEnabled) ringB.Rebuild();   // sizes are in blocks
                 SceneView.RepaintAll();
             }
 
@@ -719,9 +723,57 @@ namespace TankRig.Editor
                 setup.reloadTime = reload;
                 setup.gunPower = power;
             }
+            // the main gun's rounds: they really fly, so their speed decides when they land
+            var so = new SerializedObject(setup);
+            var ammo = so.FindProperty("mainGunAmmo");
+            ammoFold = EditorGUILayout.Foldout(ammoFold, $"主砲の弾種（{ammo.arraySize} 種、1〜 のキーで選ぶ）", true);
+            if (ammoFold)
+                using (new EditorGUI.IndentLevelScope())
+                {
+                    EditorGUILayout.HelpBox("弾は初速と空気抵抗で本当に飛び、着弾までの時間は弾の速さで決まります。射撃統制が弾の落ちる分だけ砲を上に向けます。", MessageType.None);
+                    for (int i = 0; i < ammo.arraySize; i++)
+                    {
+                        var a = ammo.GetArrayElementAtIndex(i);
+                        using (new EditorGUILayout.HorizontalScope())
+                        {
+                            EditorGUILayout.LabelField($"{i + 1}: {a.FindPropertyRelative("name").stringValue}", EditorStyles.boldLabel);
+                            if (GUILayout.Button("削除", GUILayout.Width(48f))) { ammo.DeleteArrayElementAtIndex(i); break; }
+                        }
+                        using (new EditorGUI.IndentLevelScope())
+                        {
+                            EditorGUILayout.PropertyField(a.FindPropertyRelative("name"), new GUIContent("名前"));
+                            EditorGUILayout.PropertyField(a.FindPropertyRelative("code"), new GUIContent("記号", "照準器の距離尺などに出す短い記号"));
+                            EditorGUILayout.PropertyField(a.FindPropertyRelative("kind"), new GUIContent("種類"));
+                            EditorGUILayout.Slider(a.FindPropertyRelative("muzzleVelocity"), 300f, 2000f, new GUIContent("砲口初速（m/s）", "着弾までの時間がこれで決まります"));
+                            EditorGUILayout.Slider(a.FindPropertyRelative("velocityLossPerKm"), 0f, 0.9f, new GUIContent("空気抵抗（1 km で失う速さの割合）"));
+                            EditorGUILayout.Slider(a.FindPropertyRelative("maxRange"), 500f, 8000f, new GUIContent("最大距離（m）", "弾はここまで飛びます。照準器の距離尺もここまで"));
+                            EditorGUILayout.IntSlider(a.FindPropertyRelative("sabotPetals"), 0, 6, new GUIContent("装弾筒の枚数", "砲口を出てすぐ外れて飛び散ります（0 = なし）。3 枚なら砲弾のモデルの装弾筒を使います"));
+                            EditorGUILayout.PropertyField(a.FindPropertyRelative("massKg"), new GUIContent("弾の重さ（kg）", "着弾の大きさ。0 = 種類から"));
+                            EditorGUILayout.PropertyField(a.FindPropertyRelative("explosiveKg"), new GUIContent("炸薬（kg）", "爆発の大きさ。-1 = 種類から"));
+                            var tr = a.FindPropertyRelative("tracer");
+                            EditorGUILayout.PropertyField(tr, new GUIContent("曳光", "弾の尾部の曳光剤が淡く光ります"));
+                            if (tr.boolValue)
+                                using (new EditorGUI.IndentLevelScope())
+                                {
+                                    EditorGUILayout.PropertyField(a.FindPropertyRelative("tracerColor"), new GUIContent("曳光の色"));
+                                    EditorGUILayout.Slider(a.FindPropertyRelative("tracerBrightness"), 0f, 1f, new GUIContent("曳光の明るさ", "機関銃の曳光弾 = 1"));
+                                    EditorGUILayout.Slider(a.FindPropertyRelative("tracerBurnout"), 100f, 8000f, new GUIContent("燃え尽きる距離（m）"));
+                                }
+                        }
+                    }
+                    using (new EditorGUILayout.HorizontalScope())
+                    {
+                        if (GUILayout.Button("+ 弾種を追加")) { ammo.InsertArrayElementAtIndex(ammo.arraySize); }
+                        if (GUILayout.Button("西側 120 mm に戻す")) { setup.mainGunAmmo = Sights.AmmoType.MainGunWestern(); so.Update(); }
+                        if (GUILayout.Button("東側 125 mm に戻す")) { setup.mainGunAmmo = Sights.AmmoType.MainGunSoviet(); so.Update(); }
+                    }
+                }
+            so.ApplyModifiedProperties();
         }
 
         // ------------------------------------------------------------------ finish (always at the bottom)
+
+        bool ammoFold;
 
         void DrawFinish()
         {
@@ -735,7 +787,7 @@ namespace TankRig.Editor
                     if (GUILayout.Button(new GUIContent("戦車を完成させる", "操縦・照準・武装・エフェクト・ライト・カメラ・物理を組み込みます。設定を変えたら押し直してください"), bigButton, GUILayout.Height(32f)))
                     {
                         suspensionPreview = 0f;
-                        var c = TankRigBuilder.Complete(setup, createGround, setupCamera);
+                        var c = TankRigBuilder.Complete(setup, setupCamera);
                         Selection.activeGameObject = c.gameObject;
                         status = "完成しました。▶ で再生すると、WASD で走行、マウスで照準、左クリックで主砲、Space で機銃、中クリックか F で副武装、右クリックでズーム、L でライトです。設定を変えたら、もう一度「戦車を完成させる」を押してください。";
                     }
@@ -746,12 +798,11 @@ namespace TankRig.Editor
                         EditorApplication.isPlaying = true;
                     }
             }
-            string opts = (createGround ? "テスト用の地面あり" : "地面なし") + "・" + (setupCamera ? "カメラを設定" : "カメラはそのまま");
+            string opts = setupCamera ? "カメラを設定" : "カメラはそのまま";
             finishOptions = EditorGUILayout.Foldout(finishOptions, "完成時のオプション（" + opts + "）", true);
             if (finishOptions)
                 using (new EditorGUI.IndentLevelScope())
                 {
-                    createGround = EditorGUILayout.ToggleLeft("テスト用の地面を作る（坂・丘・的・壁・石・丸太・段差つき）", createGround);
                     setupCamera = EditorGUILayout.ToggleLeft("メインカメラを戦車の三人称カメラにする", setupCamera);
                 }
             EditorGUILayout.Space(2f);

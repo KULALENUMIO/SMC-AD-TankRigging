@@ -272,7 +272,7 @@ namespace TankRig.FX
 
         float FindGround(Vector3 at)
         {
-            var t = Terrain.activeTerrain;
+            var t = GroundLook.TerrainAt(at);
             if (t != null) return t.SampleHeight(at) + t.transform.position.y;
             float best = float.MaxValue, y = groundFallbackY;
             foreach (var h in Physics.RaycastAll(at + Vector3.up * 0.05f, Vector3.down, 60f, ~0, QueryTriggerInteraction.Ignore))
@@ -488,7 +488,7 @@ namespace TankRig.FX
             ds.SetVector("_Under", new Vector3(0f, D.boxMin.y, 0f));
             ds.SetVector("_Back", new Vector3(-1f, 0f, 0f));
             ds.SetFloat("_UseSolid", 0f);   // the parts' bounding boxes swallow the hull top: dust ignores the tank (hidden inside it by depth)
-            Vector3 toSun = sun ? -sun.transform.forward : Vector3.up;
+            Vector3 toSun = FxScene.DirOf(sun ? sun : FxScene.Sun);
             ds.SetVector("_SunDirGrid", toGrid.MultiplyVector(toSun).normalized);
             ds.SetFloat("_SigmaK", DustSigma);
         }
@@ -636,7 +636,7 @@ namespace TankRig.FX
             solver.SetMatrix("_MuzzleToGrid", toGrid * mf);
             solver.SetVector("_UpGrid", toGrid.MultiplyVector(Vector3.up).normalized);
             solver.SetVector("_Wind", toGrid.MultiplyVector(p.wind));
-            Vector3 toSun = sun ? -sun.transform.forward : Vector3.up;
+            Vector3 toSun = FxScene.DirOf(sun ? sun : FxScene.Sun);
             solver.SetVector("_SunDirGrid", toGrid.MultiplyVector(toSun).normalized);
         }
 
@@ -995,9 +995,9 @@ namespace TankRig.FX
             }
             Props.SetVector("_MB_DustLook", new Vector4(dd ? 1f : 0f, DustSigma, 0f, 0f));
             Props.SetVector("_MB_ResB", b ? new Vector4(B.res.x, B.res.y, B.res.z, B.cell) : Vector4.one);
-            Vector3 toSun = sun ? -sun.transform.forward : Vector3.up;
+            Vector3 toSun = FxScene.DirOf(sun ? sun : FxScene.Sun);
             Props.SetVector("_MB_SunDir", toSun);
-            Color sc = sun ? sun.color.linear * sun.intensity * Mathf.CorrelatedColorTemperatureToRGB(sun.useColorTemperature ? sun.colorTemperature : 6500f).linear : Color.white * 100000f;
+            Color sc = FxScene.LuxOf(sun ? sun : FxScene.Sun);
             Props.SetVector("_MB_SunLux", sc);
             Props.SetVector("_MB_Ambient", ambient);
             float sr = XShockR(Time), ss = XShockS(Time);

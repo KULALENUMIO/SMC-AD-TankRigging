@@ -66,8 +66,8 @@ namespace TankRig.FX
         System.Random rng = new System.Random(321);
         float R() => (float)rng.NextDouble();
 
-        public Vector3 SunDir => sun ? -sun.transform.forward : Vector3.up;
-        public Color SunLux => sun ? sun.color.linear * sun.intensity * Mathf.CorrelatedColorTemperatureToRGB(sun.useColorTemperature ? sun.colorTemperature : 6500f).linear : Color.white * 100000f;
+        public Vector3 SunDir => FxScene.DirOf(sun ? sun : FxScene.Sun);
+        public Color SunLux => FxScene.LuxOf(sun ? sun : FxScene.Sun);
         public Color Ambient => ambient;
 
         void OnEnable() { if (!sun) sun = FxScene.FindSun(); if (!GunFlashFX.Sources.Contains(this)) GunFlashFX.Sources.Add(this); Setup(); }
@@ -329,7 +329,7 @@ namespace TankRig.FX
 
         float GroundY(Vector3 p, Transform ignore)
         {
-            var ter = Terrain.activeTerrain;
+            var ter = GroundLook.TerrainAt(p);
             if (ter) return ter.SampleHeight(p) + ter.transform.position.y;
             float best = float.MaxValue, y = p.y - 1f;
             int hits = Physics.RaycastNonAlloc(p + Vector3.up * 3f, Vector3.down, GroundLook.Hits, 10f, ~0, QueryTriggerInteraction.Ignore);   // no garbage per frame

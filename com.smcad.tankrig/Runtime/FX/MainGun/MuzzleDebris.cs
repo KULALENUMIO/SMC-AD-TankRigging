@@ -190,7 +190,7 @@ namespace TankRig.FX
 
         float GroundY(Vector3 p)
         {
-            var ter = Terrain.activeTerrain;
+            var ter = GroundLook.TerrainAt(p);
             if (ter) return ter.SampleHeight(p) + ter.transform.position.y;
             float best = float.MaxValue, y = fallbackY;
             int hits = Physics.RaycastNonAlloc(p + Vector3.up * 4f, Vector3.down, GroundLook.Hits, 30f, ~0, QueryTriggerInteraction.Ignore);

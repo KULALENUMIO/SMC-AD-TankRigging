@@ -566,6 +566,7 @@ namespace TankRig.Editor
                             new GUIContent("火力", "主砲の 1 = 標準に対して。車体への反動、砲身の後退量、カメラの揺れ、発砲炎の大きさに比例"));
                         EditorGUILayout.Slider(e.FindPropertyRelative("range"), 100f, 3000f, new GUIContent("射程（m）"));
                         EditorGUILayout.Slider(e.FindPropertyRelative("caliberMm"), 12.7f, 60f, new GUIContent("口径（mm）", "リアルなエフェクトの発砲炎・煙・光の大きさがこれで決まります"));
+                        DrawRound(e.FindPropertyRelative("round"), e.FindPropertyRelative("caliberMm"));
                     }
                     else DrawSpec(e.FindPropertyRelative("machineGun"));
                 }
@@ -580,8 +581,8 @@ namespace TankRig.Editor
             {
                 switch (presetKind)
                 {
-                    case 0: SetSpec(spec, 800f, 0.5f, 1000f, 3, 750f, 250, 6f, 1f); break;
-                    case 1: SetSpec(spec, 500f, 0.35f, 1800f, 4, 850f, 100, 8f, 2f); break;
+                    case 0: SetSpec(spec, 800f, 0.5f, 1000f, 3, 750f, 250, 6f, 1f); ApplyRound(spec.FindPropertyRelative("round"), RoundModel.Nato762x51, spec.FindPropertyRelative("caliberMm")); break;
+                    case 1: SetSpec(spec, 500f, 0.35f, 1800f, 4, 850f, 100, 8f, 2f); ApplyRound(spec.FindPropertyRelative("round"), RoundModel.Nato127x99, spec.FindPropertyRelative("caliberMm")); break;
                     default: SetSpec(spec, 750f, 0.5f, 1200f, 1, 300f, 0, 5f, 1f); break;
                 }
                 status = "機銃の性能を「" + PresetNames[Mathf.Clamp(presetKind, 0, 2)] + "」のひな形にしました。";
@@ -608,8 +609,7 @@ namespace TankRig.Editor
             EditorGUILayout.Slider(spec.FindPropertyRelative("roundsPerMinute"), 60f, 1500f, new GUIContent("発射レート（発/分）"));
             EditorGUILayout.Slider(spec.FindPropertyRelative("spread"), 0f, 5f, new GUIContent("弾の広がり（度）"));
             EditorGUILayout.Slider(spec.FindPropertyRelative("range"), 50f, 3000f, new GUIContent("射程（m）"));
-            EditorGUILayout.IntSlider(spec.FindPropertyRelative("tracerEvery"), 1, 10, new GUIContent("曳光弾（何発に 1 発）"));
-            EditorGUILayout.Slider(spec.FindPropertyRelative("tracerSpeed"), 50f, 1500f, new GUIContent("曳光弾の速さ（m/s）"));
+            DrawRound(spec.FindPropertyRelative("round"), spec.FindPropertyRelative("caliberMm"));
             var belt = spec.FindPropertyRelative("beltSize");
             EditorGUILayout.IntSlider(belt, 0, 1000, new GUIContent("ベルトの弾数（0 = 無限）"));
             using (new EditorGUI.DisabledScope(belt.intValue <= 0))
@@ -618,13 +618,58 @@ namespace TankRig.Editor
             EditorGUILayout.Slider(spec.FindPropertyRelative("caliberMm"), 5.56f, 20f, new GUIContent("口径（mm）", "リアルなエフェクトの発砲炎・煙・光の大きさがこれで決まります"));
         }
 
+        /// <summary>The round a gun fires: pick a model (fills everything), then change anything.</summary>
+        void DrawRound(SerializedProperty round, SerializedProperty caliber)
+        {
+            if (round == null) return;
+            var model = round.FindPropertyRelative("model");
+            EditorGUI.BeginChangeCheck();
+            EditorGUILayout.PropertyField(model, new GUIContent("弾のモデル", "選ぶと下の値（初速・空気抵抗・曳光弾の割合と色・燃え尽き・跳弾）がまとめて入ります"));
+            if (EditorGUI.EndChangeCheck() && model.enumValueIndex != (int)RoundModel.Custom) ApplyRound(round, (RoundModel)model.enumValueIndex, caliber);
+            EditorGUI.BeginChangeCheck();
+            using (new EditorGUI.IndentLevelScope())
+            {
+                EditorGUILayout.PropertyField(round.FindPropertyRelative("kind"), new GUIContent("弾の種類"));
+                EditorGUILayout.Slider(round.FindPropertyRelative("muzzleVelocity"), 200f, 2000f, new GUIContent("砲口初速（m/s）", "着弾までの時間がこれで決まります"));
+                EditorGUILayout.Slider(round.FindPropertyRelative("velocityLossPerKm"), 0f, 0.95f, new GUIContent("空気抵抗（1 km で失う速さの割合）"));
+                var every = round.FindPropertyRelative("tracerEvery");
+                EditorGUILayout.IntSlider(every, 0, 10, new GUIContent("曳光弾の割合（何発に 1 発）", "0 = なし、1 = 全弾"));
+                using (new EditorGUI.DisabledScope(every.intValue <= 0))
+                {
+                    EditorGUILayout.PropertyField(round.FindPropertyRelative("tracerColor"), new GUIContent("曳光の色"));
+                    EditorGUILayout.Slider(round.FindPropertyRelative("tracerBrightness"), 0.1f, 10f, new GUIContent("曳光の明るさ"));
+                    EditorGUILayout.Slider(round.FindPropertyRelative("tracerStart"), 0f, 200f, new GUIContent("光り始める距離（m）"));
+                    EditorGUILayout.Slider(round.FindPropertyRelative("tracerBurnout"), 100f, 4000f, new GUIContent("燃え尽きる距離（m）"));
+                }
+                EditorGUILayout.Slider(round.FindPropertyRelative("ricochetChance"), 0f, 1f, new GUIContent("跳弾の確率", "浅い角度で当たったとき（角度が浅いほど跳ねやすい）"));
+                EditorGUILayout.Slider(round.FindPropertyRelative("ricochetAngle"), 0f, 45f, new GUIContent("跳ねる最大の角度（度）"));
+            }
+            if (EditorGUI.EndChangeCheck()) model.enumValueIndex = (int)RoundModel.Custom;   // changed by hand
+        }
+
+        static void ApplyRound(SerializedProperty round, RoundModel m, SerializedProperty caliber)
+        {
+            var p = RoundSpec.Preset(m);
+            round.FindPropertyRelative("kind").enumValueIndex = (int)p.kind;
+            round.FindPropertyRelative("caliberMm").floatValue = p.caliberMm;
+            round.FindPropertyRelative("muzzleVelocity").floatValue = p.muzzleVelocity;
+            round.FindPropertyRelative("velocityLossPerKm").floatValue = p.velocityLossPerKm;
+            round.FindPropertyRelative("massGrams").floatValue = p.massGrams;
+            round.FindPropertyRelative("tracerEvery").intValue = p.tracerEvery;
+            round.FindPropertyRelative("tracerColor").colorValue = p.tracerColor;
+            round.FindPropertyRelative("tracerStart").floatValue = p.tracerStart;
+            round.FindPropertyRelative("tracerBurnout").floatValue = p.tracerBurnout;
+            round.FindPropertyRelative("ricochetChance").floatValue = p.ricochetChance;
+            round.FindPropertyRelative("ricochetAngle").floatValue = p.ricochetAngle;
+            if (caliber != null) caliber.floatValue = p.caliberMm;
+            round.FindPropertyRelative("model").enumValueIndex = (int)m;
+        }
+
         static void SetSpec(SerializedProperty spec, float rpm, float spread, float range, int tracerEvery, float tracerSpeed, int belt, float reload, float impact)
         {
             spec.FindPropertyRelative("roundsPerMinute").floatValue = rpm;
             spec.FindPropertyRelative("spread").floatValue = spread;
             spec.FindPropertyRelative("range").floatValue = range;
-            spec.FindPropertyRelative("tracerEvery").intValue = tracerEvery;
-            spec.FindPropertyRelative("tracerSpeed").floatValue = tracerSpeed;
             spec.FindPropertyRelative("beltSize").intValue = belt;
             spec.FindPropertyRelative("beltReload").floatValue = reload;
             spec.FindPropertyRelative("impactScale").floatValue = impact;

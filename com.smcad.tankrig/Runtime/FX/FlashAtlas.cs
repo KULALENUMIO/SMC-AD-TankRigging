@@ -14,6 +14,9 @@ namespace TankRig.FX
         /// <summary>Optional, any size: rg motion of each frame to the next (card uv, 0.5 = none, +-FlowRange). With it the
         /// shader slides the two frames it blends along the motion (flow-blended flipbook) instead of cross-fading.</summary>
         public Texture2DArray C;
+        /// <summary>Optional, six-way lighting (any size): rgb how lit the gas seen there is when the light comes from the
+        /// right / above / the camera's side (D) and from the left / below / behind (E). Without them the cards shade a sphere.</summary>
+        public Texture2DArray D, E;
         /// <summary>The motion texture's range: 0 / 1 = this much of the card back / forward.</summary>
         public const float FlowRange = 0.25f;
         /// <summary>Frames per side of the baked flipbooks.</summary>
@@ -31,6 +34,9 @@ namespace TankRig.FX
         /// <summary>Baked slices (CPU only): the slice holding the same flipbook seen from straight above (-1 = none).
         /// Its place.y is the height of the flat card (firing frame).</summary>
         public readonly int[] top = NoTop();
+        /// <summary>Baked slices (CPU only): the slice holding the same flipbook seen along the card's direction (down the
+        /// bore: from behind / in front of the gun; -1 = none). Its card stands upright at the side-on card's place.</summary>
+        public readonly int[] end = NoTop();
         static int[] NoTop() { var t = new int[MaxSlices]; for (int i = 0; i < t.Length; i++) t[i] = -1; return t; }
 
         /// <summary>The (fractional) frame of a baked slice at shot time t.</summary>
@@ -44,6 +50,10 @@ namespace TankRig.FX
 
         /// <summary>Slices of the default set: the fireball, the muzzle cloud, the ground dust (baked from the simulation).</summary>
         public const int SliceFire = 0, SliceSmoke = 1, SliceDust = 2;
+        /// <summary>Slice names (baked atlas): find the impact's slices by name.</summary>
+        public string[] names = new string[0];
+        /// <summary>The slice with this name (-1 = none in this atlas).</summary>
+        public int Slice(string name) => System.Array.IndexOf(names, name);
 
         static FlashAtlas def;
         /// <summary>The flipbooks baked from the simulation (Resources/TankRigFX/BlastAtlas), else procedural stand-ins.</summary>

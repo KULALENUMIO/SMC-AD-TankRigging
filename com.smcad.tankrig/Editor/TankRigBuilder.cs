@@ -605,7 +605,11 @@ namespace TankRig.Editor
 
         // ------------------------------------------------------------------ step 5: finish
 
-        public static TankController Complete(TankRigSetup s, bool createGround, bool setupCamera)
+        /// <summary>Old signature: the test ground option is gone (build a stage scene instead); the flag is ignored.</summary>
+        [System.Obsolete("The test ground was removed: use Complete(setup, setupCamera).")]
+        public static TankController Complete(TankRigSetup s, bool createGround, bool setupCamera) => Complete(s, setupCamera);
+
+        public static TankController Complete(TankRigSetup s, bool setupCamera = true)
         {
             Undo.IncrementCurrentGroup();
             int group = Undo.GetCurrentGroup();
@@ -648,6 +652,12 @@ namespace TankRig.Editor
             c.maxElevation = s.maxElevation;
             c.reloadTime = s.reloadTime;
             c.gunPower = s.gunPower;
+            if (s.mainGunAmmo != null && s.mainGunAmmo.Length > 0)
+            {
+                c.mainGunAmmo = new Sights.AmmoType[s.mainGunAmmo.Length];
+                for (int i = 0; i < s.mainGunAmmo.Length; i++) c.mainGunAmmo[i] = s.mainGunAmmo[i]?.Clone() ?? new Sights.AmmoType();
+                c.mainAmmoIndex = Mathf.Clamp(c.mainAmmoIndex, 0, c.mainGunAmmo.Length - 1);
+            }
             c.bodySway = s.suspension ? s.bodySway : 0f;
             c.maxBounce = s.suspension ? s.suspensionBump : 0f;
 
@@ -691,7 +701,6 @@ namespace TankRig.Editor
             SetupBody(s, c, hb);
 
             if (setupCamera) SetupCamera(c, hb, s);
-            if (createGround) CreateTestGround(root, root.position.y + c.groundOffset);
 
             EditorUtility.SetDirty(c);
             Undo.CollapseUndoOperations(group);
@@ -890,67 +899,6 @@ namespace TankRig.Editor
             Vector3 pivot = root.position + Vector3.up * tc.height;
             cam.transform.position = pivot - root.forward * tc.distance + Vector3.up * tc.distance * 0.2f;
             cam.transform.rotation = Quaternion.LookRotation(pivot - cam.transform.position);
-        }
-
-        public const string GroundName = "TankRig_TestGround";
-
-        static void CreateTestGround(Transform tank, float groundY)
-        {
-            var old = GameObject.Find(GroundName);
-            if (old) Undo.DestroyObjectImmediate(old);
-            var root = new GameObject(GroundName);
-            Undo.RegisterCreatedObjectUndo(root, "テスト用の地面");
-            var mat = TankFxFactory.GroundMaterial();
-            Vector3 c = tank.position;
-            Vector3 f = Vector3.ProjectOnPlane(tank.forward, Vector3.up).normalized;
-            Vector3 r = Vector3.Cross(Vector3.up, f);
-
-            void Add(PrimitiveType type, string name, Vector3 pos, Vector3 scale, Quaternion rot)
-            {
-                var go = GameObject.CreatePrimitive(type);
-                go.name = name;
-                go.transform.SetParent(root.transform, false);
-                go.transform.SetPositionAndRotation(pos, rot);
-                go.transform.localScale = scale;
-                go.GetComponent<Renderer>().sharedMaterial = mat;
-            }
-
-            Add(PrimitiveType.Plane, "Ground", new Vector3(c.x, groundY, c.z), new Vector3(60f, 1f, 60f), Quaternion.identity);
-            var face = Quaternion.LookRotation(f, Vector3.up);
-            Add(PrimitiveType.Cube, "Ramp", new Vector3(c.x, groundY - 0.6f, c.z) + f * 35f, new Vector3(10f, 2f, 18f), face * Quaternion.Euler(-10f, 0f, 0f));
-            Add(PrimitiveType.Cube, "Hill", new Vector3(c.x, groundY - 2.2f, c.z) + f * 40f + r * 30f, new Vector3(20f, 5f, 20f), face * Quaternion.Euler(0f, 45f, 8f));
-            Add(PrimitiveType.Cube, "Target", new Vector3(c.x, groundY + 2.5f, c.z) + f * 90f - r * 20f, new Vector3(6f, 5f, 6f), face);
-            Add(PrimitiveType.Cube, "Wall", new Vector3(c.x, groundY + 1.5f, c.z) - f * 40f, new Vector3(30f, 3f, 1f), face);
-
-            // obstacles: rocks straight ahead, logs and steps on the left lane, a washboard on the right lane
-            Vector3 g0 = new Vector3(c.x, groundY, c.z);
-            for (int i = 0; i < 7; i++)
-            {
-                float size = 0.55f + 0.12f * (i % 3);
-                Add(PrimitiveType.Cube, "Rock" + i, g0 + f * (14f + i * 1.7f) + r * ((i % 2 == 0 ? -1f : 1f) * (0.6f + 0.25f * (i % 4))) + Vector3.up * size * 0.15f,
-                    Vector3.one * size, face * Quaternion.Euler(20f + i * 17f, i * 41f, 15f + i * 23f));
-            }
-            for (int i = 0; i < 3; i++)
-                Add(PrimitiveType.Capsule, "Log" + i, g0 - r * 15f + f * (14f + i * 5f) + Vector3.up * 0.15f,
-                    new Vector3(0.45f, 3.5f, 0.45f), face * Quaternion.Euler(0f, 0f, 90f));
-            Add(PrimitiveType.Cube, "Step50", g0 - r * 15f + f * 36f + Vector3.up * 0.25f, new Vector3(8f, 0.5f, 6f), face);
-            Add(PrimitiveType.Cube, "Step80", g0 - r * 15f + f * 50f + Vector3.up * 0.4f, new Vector3(8f, 0.8f, 6f), face);
-            for (int i = 0; i < 12; i++)
-                Add(PrimitiveType.Cylinder, "Bump" + i, g0 + r * 15f + f * (12f + i * 1.6f) - Vector3.up * 0.3f,
-                    new Vector3(0.8f, 4f, 0.8f), face * Quaternion.Euler(0f, 0f, 90f));
-
-            // slopes on the far left: a 20° climb straight ahead and a 15° side slope beside it
-            void Slope(string name, Vector3 start, float pitch, float roll, float length, float width)
-            {
-                const float t = 2f; // thickness
-                var rot = face * Quaternion.Euler(-pitch, 0f, roll);
-                Vector3 fw = rot * Vector3.forward, upv = rot * Vector3.up;
-                // the top face starts at the ground at "start" and rises along the slope
-                Vector3 centre = start + fw * (length * 0.5f) - upv * (t * 0.5f);
-                Add(PrimitiveType.Cube, name, centre, new Vector3(width, t, length), rot);
-            }
-            Slope("Slope20", g0 - r * 35f + f * 10f, 20f, 0f, 24f, 9f);
-            Slope("SideSlope15", g0 - r * 52f - f * 10f + Vector3.up * 1.2f, 0f, 15f, 60f, 10f);
         }
     }
 }

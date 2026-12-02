@@ -118,7 +118,7 @@ namespace TankRig.Sights
             // an eye point already riding the mount (not the recoiling barrel) is used as it is; others keep the place they had
             bool live = eyePoint && eyePoint.IsChildOf(m) && !(t && t.barrel && t.barrel != m && eyePoint.IsChildOf(t.barrel));
             eye = live ? eyePoint.position : m.TransformPoint(mountEye);
-            Vector3 f = rig ? rig.GunDirection : m.forward;
+            Vector3 f = rig ? rig.SightLine : m.forward;   // the bore less the fire control's raise: the centre is where the round goes
             rot = Quaternion.LookRotation(f, m.TransformDirection(mountUp));
         }
 
@@ -138,7 +138,7 @@ namespace TankRig.Sights
         /// </summary>
         protected Vector3 SteerGun(Vector2 look, float sensitivity, float fov, float range)
         {
-            Vector3 gun = rig.GunDirection;
+            Vector3 gun = rig.SightLine;
             if (!hasGunCommand) { gunCommand = gun; hasGunCommand = true; }
             if (look != Vector2.zero)
             {
@@ -176,7 +176,7 @@ namespace TankRig.Sights
         /// <summary>Gun-fixed sights: on entering, start from where the gun points now (the view does not jump).</summary>
         protected void EnterGunFixed()
         {
-            gunCommand = rig.GunDirection;
+            gunCommand = rig.SightLine;
             hasGunCommand = true;
             if (hideOwnTank) rig.SetOwnTankHidden(true);
         }

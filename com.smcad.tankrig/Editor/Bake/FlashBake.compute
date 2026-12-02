@@ -4,7 +4,17 @@
 //   r  coverage 1 - exp(-tau)       g  temperature (glow-weighted)       b  brightness (1 - soot; dirt stays bright)
 // and, in _OutFlow, how the visible gas moves across the card: the velocity weighted like the colour (what is seen),
 // projected on the card's axes, in card-uv per second (for flow-blended flipbooks).
+// Six-way lighting (_Light 1): first the box's extinction is put on a grid in the card's frame (Density), then swept
+// along each axis both ways (SweepU / V / W): every cell gets its optical depth toward the six sides of the box. The
+// projection then weights the light reaching each step from each side by what is seen of it (T x opacity), as a
+// fraction of what is seen: _OutL0 = light from +U (right), +V (above), -W (the camera's side); _OutL1 = from -U, -V, +W.
+// The transmittance is two octaves (0.7 e^-t + 0.3 e^-0.3t: light scattered more than once gets further), like the
+// run-time approximation it replaces.
 #pragma kernel Project
+#pragma kernel Density
+#pragma kernel SweepU
+#pragma kernel SweepV
+#pragma kernel SweepW
 
 Texture3D<float4> _SA, _SB, _SC, _SD;
 Texture3D<float4> _VA, _VB, _VC, _VD;   // velocity (m/s, grid axes)
@@ -22,11 +32,98 @@ float4 _AxisU, _AxisV, _AxisW;   // world axes scaled by their half extents (u r
 int _Steps;
 int _Res;             // cell size in texels
 RWTexture2D<float4> _Out;
+RWTexture2D<float4> _OutL0, _OutL1;
+int _Light;                 // 1 = also the six-way light (needs Density + Sweeps first)
+int3 _GridN;                // the light grid (u, v, w cells)
+float _K;                   // the slice's optical-depth scale (what the cards are drawn with)
+RWTexture3D<float> _Dens;   // extinction on the light grid (1/m)
+// optical depth (scaled by _K) toward +U, -U, +V, -V, +W, -W (one-channel: written by one sweep each, no typed loads)
+RWTexture3D<float> _TUp, _TUn, _TVp, _TVn, _TWp, _TWn;
+Texture3D<float> _RUp, _RUn, _RVp, _RVn, _RWp, _RWn;
 
 bool In01(float3 u) { return all(u >= 0) && all(u <= 1); }
 // the simulation's boxes end abruptly: gas that reached a side or the top is cut there in a straight line (seen from
 // above, a cloud with a ruler edge). Thin it out over the last few cells of the outermost box it is in (not the floor).
 float EdgeW(float3 u) { float3 m = min(u, 1.0 - u); return smoothstep(0.0, 0.1, m.x) * smoothstep(0.0, 0.1, m.z) * smoothstep(0.0, 0.1, 1.0 - u.y); }
+
+// the extinction (1/m) at a world point, and what the projection needs of it
+float SigAt(float3 P, out float heat, out float soot, out float3 vel, out float vw)
+{
+    float sig = 0.0; heat = 0.0; soot = 0.0; vel = 0; vw = 0;
+    float ew = 0.0;   // how far inside the boxes (1 = clear of every edge)
+    if (_Mode == 0)
+    {
+        float4 S = 0;
+        float3 uA = mul(_W2UA, float4(P, 1)).xyz;
+        if (_Use.x > 0.5 && In01(uA))
+        {
+            ew = max(ew, EdgeW(uA));
+            S = _SA.SampleLevel(sampler_linear_clamp, uA, 0);
+            vel += mul((float3x3)_RA, _VA.SampleLevel(sampler_linear_clamp, uA, 0).xyz) * S.x; vw += S.x;
+        }
+        if (_Use.y > 0.5)
+        {
+            float3 uB = mul(_W2UB, float4(P, 1)).xyz;
+            if (In01(uB)) { ew = max(ew, EdgeW(uB)); float4 SB = _SB.SampleLevel(sampler_linear_clamp, uB, 0); vel += mul((float3x3)_RB, _VB.SampleLevel(sampler_linear_clamp, uB, 0).xyz) * SB.x; vw += SB.x; float tot = S.x + SB.x; if (tot > 1e-6) S.w = (S.w * S.x + SB.w * SB.x) / tot; S.y = max(S.y, SB.y); S.x = tot; }
+        }
+        if (_Use.z > 0.5)
+        {
+            float3 uC = mul(_W2UC, float4(P, 1)).xyz;
+            if (In01(uC)) { ew = max(ew, EdgeW(uC)); float4 SC = _SC.SampleLevel(sampler_linear_clamp, uC, 0); vel += mul((float3x3)_RC, _VC.SampleLevel(sampler_linear_clamp, uC, 0).xyz) * SC.x; vw += SC.x; float tot = S.x + SC.x; if (tot > 1e-6) S.w = (S.w * S.x + SC.w * SC.x) / tot; S.y = max(S.y, SC.y); S.x = tot; }
+        }
+        heat = saturate((S.y - 0.7) / max(_Look.w, 1e-3));
+        sig = _Look.x * pow(max(S.x, 0.0), _Look.y) + _Look.z * heat;
+        soot = saturate(S.w);
+    }
+    else if (_Use.w > 0.5)
+    {
+        float3 uD = mul(_W2UD, float4(P, 1)).xyz;
+        if (In01(uD)) { ew = EdgeW(uD); float4 D = _SD.SampleLevel(sampler_linear_clamp, uD, 0); sig = _DustSigma * max(D.x + 2.0 * D.y, 0.0); soot = saturate(D.y / max(D.x + D.y, 1e-4)) * 0.3;
+                        vel = mul((float3x3)_RD, _VD.SampleLevel(sampler_linear_clamp, uD, 0).xyz); vw = 1; }
+    }
+    return sig * ew;
+}
+
+// ---- six-way light: extinction on a grid in the card's frame, then optical depth toward each side
+float3 CardPoint(float3 c) { return _Origin.xyz + _AxisU.xyz * c.x + _AxisV.xyz * c.y + _AxisW.xyz * c.z; }   // c in -1..1
+[numthreads(4, 4, 4)]
+void Density(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint3)_GridN)) return;
+    float3 c = (id + 0.5) / _GridN * 2.0 - 1.0;
+    float heat, soot, vw; float3 vel;
+    _Dens[id] = SigAt(CardPoint(c), heat, soot, vel, vw);
+}
+// one line of cells along an axis (dispatched over the other two), swept both ways: each cell's optical depth to that
+// end of the box (half its own cell)
+[numthreads(8, 8, 1)]
+void SweepU(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_GridN.y || id.y >= (uint)_GridN.z) return;
+    int n = _GridN.x; float ds = 2.0 * length(_AxisU.xyz) / n * _K; float acc = 0.0;
+    for (int i = n - 1; i >= 0; i--) { uint3 q = uint3(i, id.x, id.y); float s = _Dens[q] * ds; _TUp[q] = acc + 0.5 * s; acc += s; }
+    acc = 0.0;
+    for (int j = 0; j < n; j++) { uint3 q = uint3(j, id.x, id.y); float s = _Dens[q] * ds; _TUn[q] = acc + 0.5 * s; acc += s; }
+}
+[numthreads(8, 8, 1)]
+void SweepV(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_GridN.x || id.y >= (uint)_GridN.z) return;
+    int n = _GridN.y; float ds = 2.0 * length(_AxisV.xyz) / n * _K; float acc = 0.0;
+    for (int i = n - 1; i >= 0; i--) { uint3 q = uint3(id.x, i, id.y); float s = _Dens[q] * ds; _TVp[q] = acc + 0.5 * s; acc += s; }
+    acc = 0.0;
+    for (int j = 0; j < n; j++) { uint3 q = uint3(id.x, j, id.y); float s = _Dens[q] * ds; _TVn[q] = acc + 0.5 * s; acc += s; }
+}
+[numthreads(8, 8, 1)]
+void SweepW(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_GridN.x || id.y >= (uint)_GridN.y) return;
+    int n = _GridN.z; float ds = 2.0 * length(_AxisW.xyz) / n * _K; float acc = 0.0;
+    for (int i = n - 1; i >= 0; i--) { uint3 q = uint3(id.x, id.y, i); float s = _Dens[q] * ds; _TWp[q] = acc + 0.5 * s; acc += s; }
+    acc = 0.0;
+    for (int j = 0; j < n; j++) { uint3 q = uint3(id.x, id.y, j); float s = _Dens[q] * ds; _TWn[q] = acc + 0.5 * s; acc += s; }
+}
+float Tr2(float tau) { return 0.7 * exp(-tau) + 0.3 * exp(-0.3 * tau); }
 
 [numthreads(8, 8, 1)]
 void Project(uint3 id : SV_DispatchThreadID)
@@ -37,48 +134,27 @@ void Project(uint3 id : SV_DispatchThreadID)
     float ds = 2.0 * length(_AxisW.xyz) / _Steps;
     float T = 1.0, tau = 0.0, heatW = 0.0, sootW = 0.0, wSum = 0.0;
     float3 velW = 0;
+    float3 lP = 0, lN = 0;   // six-way: the light seen from each side, weighted by what is seen of each step as the
+    float TK = 1.0, lSum = 0.0;  // cards draw it (optical depth scaled by _K, else the thick gas shows only its skin)
     for (int k = 0; k < _Steps; k++)
     {
         float3 P = base + _AxisW.xyz * (((k + 0.5) / _Steps) * 2.0 - 1.0);
-        float sig = 0.0, heat = 0.0, soot = 0.0;
-        float3 vel = 0; float vw = 0;
-        float ew = 0.0;   // how far inside the boxes (1 = clear of every edge)
-        if (_Mode == 0)
-        {
-            float4 S = 0;
-            float3 uA = mul(_W2UA, float4(P, 1)).xyz;
-            if (_Use.x > 0.5 && In01(uA))
-            {
-                ew = max(ew, EdgeW(uA));
-                S = _SA.SampleLevel(sampler_linear_clamp, uA, 0);
-                vel += mul((float3x3)_RA, _VA.SampleLevel(sampler_linear_clamp, uA, 0).xyz) * S.x; vw += S.x;
-            }
-            if (_Use.y > 0.5)
-            {
-                float3 uB = mul(_W2UB, float4(P, 1)).xyz;
-                if (In01(uB)) { ew = max(ew, EdgeW(uB)); float4 SB = _SB.SampleLevel(sampler_linear_clamp, uB, 0); vel += mul((float3x3)_RB, _VB.SampleLevel(sampler_linear_clamp, uB, 0).xyz) * SB.x; vw += SB.x; float tot = S.x + SB.x; if (tot > 1e-6) S.w = (S.w * S.x + SB.w * SB.x) / tot; S.y = max(S.y, SB.y); S.x = tot; }
-            }
-            if (_Use.z > 0.5)
-            {
-                float3 uC = mul(_W2UC, float4(P, 1)).xyz;
-                if (In01(uC)) { ew = max(ew, EdgeW(uC)); float4 SC = _SC.SampleLevel(sampler_linear_clamp, uC, 0); vel += mul((float3x3)_RC, _VC.SampleLevel(sampler_linear_clamp, uC, 0).xyz) * SC.x; vw += SC.x; float tot = S.x + SC.x; if (tot > 1e-6) S.w = (S.w * S.x + SC.w * SC.x) / tot; S.y = max(S.y, SC.y); S.x = tot; }
-            }
-            heat = saturate((S.y - 0.7) / max(_Look.w, 1e-3));
-            sig = _Look.x * pow(max(S.x, 0.0), _Look.y) + _Look.z * heat;
-            soot = saturate(S.w);
-        }
-        else if (_Use.w > 0.5)
-        {
-            float3 uD = mul(_W2UD, float4(P, 1)).xyz;
-            if (In01(uD)) { ew = EdgeW(uD); float4 D = _SD.SampleLevel(sampler_linear_clamp, uD, 0); sig = _DustSigma * max(D.x + 2.0 * D.y, 0.0); soot = saturate(D.y / max(D.x + D.y, 1e-4)) * 0.3;
-                            vel = mul((float3x3)_RD, _VD.SampleLevel(sampler_linear_clamp, uD, 0).xyz); vw = 1; }
-        }
-        sig *= ew;
+        float heat, soot, vw; float3 vel;
+        float sig = SigAt(P, heat, soot, vel, vw);
         if (sig <= 0.0) continue;
         float a = 1.0 - exp(-sig * ds);
         float w = T * a;
         heatW += w * heat; sootW += w * soot; wSum += w;
         if (vw > 1e-6) velW += w * vel / vw;
+        if (_Light == 1)
+        {
+            float3 g = float3((uv.x + 1.0) * 0.5, (uv.y + 1.0) * 0.5, (k + 0.5) / _Steps);
+            float aK = 1.0 - exp(-sig * ds * _K), wl = TK * aK;
+            TK *= 1.0 - aK; lSum += wl;
+            // (+W runs away from the camera: the camera's side is -W)
+            lP += wl * float3(Tr2(_RUp.SampleLevel(sampler_linear_clamp, g, 0)), Tr2(_RVp.SampleLevel(sampler_linear_clamp, g, 0)), Tr2(_RWn.SampleLevel(sampler_linear_clamp, g, 0)));
+            lN += wl * float3(Tr2(_RUn.SampleLevel(sampler_linear_clamp, g, 0)), Tr2(_RVn.SampleLevel(sampler_linear_clamp, g, 0)), Tr2(_RWp.SampleLevel(sampler_linear_clamp, g, 0)));
+        }
         tau += sig * ds;
         T *= 1.0 - a;
     }
@@ -88,4 +164,11 @@ void Project(uint3 id : SV_DispatchThreadID)
     _Out[id.xy] = float4(cov, temp, bright, tau);
     float3 v = wSum > 1e-5 ? velW / wSum : 0;
     _OutFlow[id.xy] = float2(dot(v, _FlowU.xyz), dot(v, _FlowV.xyz));
+    if (_Light == 1)
+    {
+        // the light per unit of what is seen (empty texels: fully lit, so the blend toward an edge does not darken it)
+        float s = max(lSum, 1e-6);
+        _OutL0[id.xy] = float4(lSum > 1e-6 ? lP / s : 1.0, 1);
+        _OutL1[id.xy] = float4(lSum > 1e-6 ? lN / s : 1.0, 1);
+    }
 }

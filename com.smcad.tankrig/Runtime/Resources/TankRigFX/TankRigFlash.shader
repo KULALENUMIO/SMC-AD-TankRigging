@@ -11,14 +11,25 @@
 // Sprite particles (type 10) read a flipbook (texture arrays A: r coverage / thickness, g temperature, b detail;
 // B: rg normal) and are lit one of four ways (extra.x): 0 uniform, 1 sphere normal, 2 normal map, 3 "scatter":
 // coverage as optical depth, a Henyey-Greenstein lobe toward the sun, two-octave self-shadowing, a backlit rim and
-// self-occluded sky light - the usual way to make a lit card read as a volume of smoke.
+// self-occluded sky light - the usual way to make a lit card read as a volume of smoke. With the atlas's six-way light
+// (D: lit from the right / above / the camera's side, E: from the left / below / behind, baked from the simulation's
+// own optical depth) the self-shadow comes from those, mixed by the sun's direction on the card, instead of a sphere.
 //
 // Particle shadows (Fourier opacity map): the soft particles are drawn from the sun into a 256 x 256 orthographic map
 // that keeps the optical depth along each sun ray as a Fourier series in depth (a0, a1, b1, a2, b2; two RGBA16F
 // targets, added up). From it any point gets the transmittance toward the sun: the particles shade each other's
 // sunlit side, and a full-screen pass darkens the scene (ground, tank) under them.
+// Cloud lighting (GunFlashPass.cloudLighting, half resolution only): the soft smoke and dust puffs (types 5, 7, 8)
+// also add their optical depth into a second half-size target. Its mips give the cloud as a whole; the composite
+// takes a normal from the screen gradient of that blurred cover and shades the smoke by it - one lit side and one
+// shaded side for the whole cloud, the puffs themselves lit almost flat (only the shared noise and the particle
+// shadows). Overlapping puffs then read as one cloud rather than a heap of balls each with its own lit side.
 // Heat haze: hot particles (exhaust near the outlet, flame, fireball) draw a screen offset into a quarter-size
 // target; a full-screen pass then reads a copy of the scene through it.
+// Shock waves (type 16, _GF_Mode 3 only): a supersonic shell's cone (apex, axis back along the flight, half-angle,
+// length). Each pixel's ray is cut with the cone: the length of it inside (fading along the cone) is the extra light
+// path through the compressed air; its screen gradient bends the scene (strongest at the cone's edges, as in a
+// shadowgraph), and a faint dark line marks the edge.
 Shader "Hidden/TankRig/Flash"
 {
     HLSLINCLUDE
@@ -42,9 +53,13 @@ Shader "Hidden/TankRig/Flash"
     float _GF_Mode;
     TEXTURE2D_X(_GF_HalfDepth);    // linear eye depth, half size, checkerboard nearest / farthest
     TEXTURE2D_X(_GF_Half);         // the low-res particles: premultiplied colour, transmittance in alpha
+    TEXTURE2D_X(_GF_Dens);         // half size, mips: r optical depth of the smoke puffs, g of everything at half size
+    float4 _GF_Defer;              // cloud lighting: x on, y slope gain, z strength, w mip level
     TEXTURE2D_ARRAY(_GF_AtlasA); SAMPLER(sampler_GF_AtlasA);
     TEXTURE2D_ARRAY(_GF_AtlasB); SAMPLER(sampler_GF_AtlasB);
     TEXTURE2D_ARRAY(_GF_AtlasC); SAMPLER(sampler_GF_AtlasC);   // motion to the next frame (rg, 0.5 = none)
+    TEXTURE2D_ARRAY(_GF_AtlasD); TEXTURE2D_ARRAY(_GF_AtlasE);   // six-way light: right, above, front / left, below, behind
+    float4 _GF_SixWay;                                         // x how much of it (0 = the sphere approximation)
     float _GF_Flow;                                            // its range (card uv); 0 = no motion texture: cross-fade
     float4 _GF_Grid[16];      // per slice: frames x, frames y, frame count, -
     float4 _GF_Light[16];     // per slice: normal softness (wrap), translucency, sphere power, max opacity
@@ -86,10 +101,43 @@ Shader "Hidden/TankRig/Flash"
     // the sun term of a particle: lit through the ones between it and the sun
     float FomSelf(float3 P) { return lerp(1.0, FomT(P), _GF_FomK.y); }
 
+    // ---- soft smoke and dust: one cloud, not a heap of balls
+    // A normal from noise fixed in the world (the same field for every puff, drifting slowly) mixed with the puff's own
+    // roundness: overlapping puffs share their lumps instead of each having its own lit side, dark side and outline.
+    // (The shading of the cloud as a whole comes from the particle shadows, FomSelf.)
+    float3 CloudNormal(float3 wp, float3 roundN, float scale)
+    {
+        float3 q = wp * scale + float3(0.0, -_TimeParameters.x * 0.12, _TimeParameters.x * 0.05);
+        const float e = 0.3;
+        float n0 = MBNoise(q);
+        float3 g = float3(MBNoise(q + float3(e, 0, 0)), MBNoise(q + float3(0, e, 0)), MBNoise(q + float3(0, 0, e))) - n0;
+        // (the puff's roundness stays with the cloud lighting on too: a small lone puff is finer than the blurred cover the
+        // cloud lighting sees, and lit flat it turned into a bright disc)
+        return normalize(roundN * 0.6 - g / e * 0.5 + float3(0.0, 0.15, 0.0));   // (more of the field: cauliflower lumps; less: a lone puff lit flat, a bright disc)
+    }
+    // Dissolving: a uniform fade leaves the same outline going see-through to the end (a ghost). Real smoke and dust go
+    // in patches and from the thin parts first. How far it has gone is pushed earlier or later by noise - patches of
+    // ~3 m fixed in the world (neighbouring puffs go together) and wisps in the puff's own frame (lp: they scale with
+    // it, so a small puff frays into small bits) - and the thin parts go first over a wide, soft range. (A hard
+    // threshold on the density was tried first: it gave each round puff a sharp outline and kept its core opaque,
+    // so the puffs read as distinct balls - the opposite of the aim.)
+    // d: density there (0..1); e: how far it has gone (0 whole .. 1 gone); returns the coverage factor.
+    float Dissolve(float d, float e, float3 wp, float seed, float3 lp)
+    {
+        float n = MBFbm(wp * 0.35 + float3(seed * 0.13, -_TimeParameters.x * 0.15, 0.0));
+        float m = MBFbm(lp);
+        float el = saturate(e + ((n - 0.5) * 0.7 + (m - 0.5) * 0.9) * 4.0 * e * (1.0 - e));
+        // (gentler than at first: a thin cloud - the gun's - lost its thin parts so early it was gone halfway through)
+        float thin = lerp(1.0, smoothstep(el * 0.45 - 0.25, el * 0.45 + 0.25, d), saturate(el * 3.0));
+        return (1.0 - pow(el, 1.6)) * thin;
+    }
+
     // ---- heat haze
     TEXTURE2D_X(_GF_Haze);       // quarter size: rg screen offset (uv), b weight
     TEXTURE2D_X(_GF_SceneCopy);  // the scene before the haze
     float _GF_HazeK;             // strength
+    TEXTURE2D_X(_GF_Shock);      // full size: rg screen offset (pixels), b edge darkening (- = lightening), a weight
+    float _GF_ShockK;            // strength
 
     struct V2F
     {
@@ -118,7 +166,7 @@ Shader "Hidden/TankRig/Flash"
     }
 
     // sharp kinds stay at full resolution: flash core, flame tongues, disc, sparks, soil grains, mud streaks
-    bool IsSharp(int t) { return t <= 3 || t == 6 || t == 9 || t == 11; }
+    bool IsSharp(int t) { return t <= 3 || t == 6 || t == 9 || t == 11 || t >= 13; }
 
     V2F VertP(uint vid : SV_VertexID)
     {
@@ -129,12 +177,28 @@ Shader "Hidden/TankRig/Flash"
         V2F o = (V2F)0;
         int mode = (int)(_GF_Mode + 0.5);
         if ((mode == 1 && IsSharp(t)) || (mode == 2 && !IsSharp(t))) { o.positionCS = float4(0, 0, -2, 1); return o; }   // not in this pass: off screen
+        if ((t == 16) != (mode == 3)) { o.positionCS = float4(0, 0, -2, 1); return o; }                                 // shock cones: their own pass only
         float size = p.width * (1.0 + p.grow * ((t == 8 && p.extra.y > 0.5) ? sqrt(p.age01) : p.age01));   // billowing dust: fast, then slow
         float3 camAbs = GetAbsolutePositionWS(float3(0, 0, 0));
         float3 P;
-        int role = t == 10 ? (int)(p.extra.x * 0.1 + 0.05) : 0;   // baked cards: 0 alone, 1 side-on with a top-down partner, 2 that partner
+        // baked cards: 0 alone, 1 side-on with a top-down partner, 2 that partner, 3 the end-on partner (seen along the
+        // card's direction), 4 side-on with both partners
+        int role = t == 10 ? (int)(p.extra.x * 0.1 + 0.05) : 0;
         float viewW = 1.0;
-        if (t == 1 || t == 2 || t == 6 || t == 11 || t == 12)
+        float iMul = 1.0;   // tracers: dimmed when widened to a minimum on screen (the same light over more pixels)
+        if (t == 16)
+        {
+            // a shock cone: a camera-facing square round it, big enough for its outline seen from anywhere (the cone is
+            // worked out per pixel); grown for perspective when it is near
+            float Lc = p.length, R = Lc * p.width;
+            float3 mid = p.pos + p.axis * (Lc * 0.5);
+            float hs = Lc * 0.5 + R;
+            float dist = length(mid - camAbs);
+            hs *= dist / max(dist - hs, dist * 0.25);
+            P = mid + (UNITY_MATRIX_V[0].xyz * c.x + UNITY_MATRIX_V[1].xyz * c.y) * hs;
+            o.uv = c;
+        }
+        else if (t == 1 || t == 2 || t == 6 || t == 11 || t >= 12)
         {
             // streak from its root along the axis, turned to face the camera around that axis
             float3 toCam = normalize(camAbs - p.pos);
@@ -144,7 +208,29 @@ Shader "Hidden/TankRig/Flash"
                       : t == 11 ? max(length(p.vel) * p.extra.w, size * 2.0)          // mud: stretched by its speed (axis back along it)
                       : t == 12 ? max(length(p.vel) * p.extra.w, size * 5.0)          // jet smoke: the same, never shorter than a short streak
                       : p.length;
+            if (t == 13 || t == 14)
+            {
+                // a tracer (or a shell's smear) far off is thinner than a pixel: keep it 1.5 pixels wide and spread its
+                // light (or its cover) over them
+                float dist = max(length(camAbs - (p.pos + p.axis * len * 0.5)), 0.1);
+                float minW = dist * 1.5 / max(abs(UNITY_MATRIX_P[1][1]) * _ScreenSize.y * 0.5, 1.0);
+                if (size < minW) { iMul = size / minW; size = minW; }
+                if (t == 13) size *= 3.0;   // the quad holds the glow round the core too
+            }
             P = p.pos + p.axis * ((c.y * 0.5 + 0.5) * len) + side * (c.x * size);
+            if (t == 12)
+            {
+                // the bore's smoke: laid out on the screen instead - along the streak as the screen shows it, never shorter
+                // than it is wide. Turned round its own axis, a streak seen end-on (looking down the jet) collapsed to a
+                // sliver and the jet fell apart into lines; this way it shortens into a round puff, as a real jet does
+                float3 vx = UNITY_MATRIX_V[0].xyz, vy = UNITY_MATRIX_V[1].xyz;
+                float2 a2 = float2(dot(p.axis, vx), dot(p.axis, vy));
+                float sl = length(a2);
+                float2 d2 = sl > 1e-3 ? a2 / sl : float2(0, 1);
+                float3 along = vx * d2.x + vy * d2.y, across = vx * -d2.y + vy * d2.x;
+                float halfLen = max(len * sl * 0.5, size * 1.1);
+                P = p.pos + p.axis * (len * 0.5) + along * (c.y * halfLen) + across * (c.x * size);
+            }
             o.uv = float2(c.x, c.y * 0.5 + 0.5);   // x across (-1..1), y along (0 root .. 1 tip)
         }
         else
@@ -157,9 +243,19 @@ Shader "Hidden/TankRig/Flash"
             // camera looks down at the card; the one not seen collapses (no fill)
             if (role > 0)
             {
-                float sv = abs(normalize(camAbs - p.pos).y);
+                float3 toCamN = normalize(camAbs - p.pos);
+                float sv = abs(toCamN.y);
                 float wTop = smoothstep(0.36, 0.72, sv);   // about 21 .. 46 degrees down
-                viewW = role == 2 ? wTop : 1.0 - wTop;
+                // looked at along the card's direction (from behind or in front of the gun): the side-on picture would show
+                // the cloud's long side - the end-on bake takes over, cross-faded about 35 .. 20 degrees off the axis
+                float wEnd = 0.0;
+                if (role >= 3)
+                {
+                    float yawE = abs(p.extra2.w) - 10.0, elE = p.delay;
+                    float3 dirE = float3(cos(yawE) * cos(elE), sin(elE), sin(yawE) * cos(elE));
+                    wEnd = smoothstep(0.80, 0.94, abs(dot(toCamN, dirE)));
+                }
+                viewW = role == 2 ? wTop : role == 3 ? (1.0 - wTop) * wEnd : role == 4 ? (1.0 - wTop) * (1.0 - wEnd) : 1.0 - wTop;
             }
             if (role == 2)
             {
@@ -177,7 +273,7 @@ Shader "Hidden/TankRig/Flash"
             // oriented sprites (a card baked side-on along a direction, extra2.w = +-(10 + yaw), elevation in 'delay'):
             // seen down that direction the card narrows towards square (+ only; - keeps its width: round things like the
             // ground dust); a raised direction tilts the card the way it runs on screen (not when seen along it)
-            if (t == 10 && abs(p.extra2.w) > 1.0)
+            if (t == 10 && abs(p.extra2.w) > 1.0 && role != 3)   // (the end-on card: a plain upright billboard)
             {
                 float yaw = abs(p.extra2.w) - 10.0, el = p.delay;
                 float3 dir = float3(cos(yaw) * cos(el), sin(el), sin(yaw) * cos(el));
@@ -205,10 +301,11 @@ Shader "Hidden/TankRig/Flash"
         o.positionCS = TransformWorldToHClip(rws);
         o.viewDepth = -TransformWorldToView(rws).z;
         o.wpos = P;
-        o.info = float4(t, p.age01, p.seed, p.intensity * viewW);
+        o.info = float4(t, p.age01, p.seed, p.intensity * viewW * iMul);
         o.info2 = float4(p.axis, 0);
         o.extra = p.extra;
         o.extra2 = p.extra2;
+        if (t == 16) o.extra2.xyz = p.pos;   // shock cone: its apex
         if (t == 8 && p.extra.y > 0.5) o.extra2.xyz = p.pos - p.extra2.xyz;   // blast dust: how far the puff has moved (extra2 = where it started)
         o.elev = (t == 10 && abs(p.extra2.w) > 1.0) ? p.delay : 0.0;
         if (t == 10)
@@ -220,6 +317,7 @@ Shader "Hidden/TankRig/Flash"
             float fa = floor(f);
             float flip = (float)(uint)(frac(p.seed * 7.31) * 4.0);   // random mirroring in x / y (bits)
             if (role == 2) flip = (float)((uint)flip & 2u);   // flat from above: mirrored across the bore at random, never along it
+            else if (role == 3) flip = (float)((uint)flip & 1u);   // end-on: left / right at random, never upside down
             else if (abs(p.extra2.w) > 1.0)
             {
                 // oriented: never upside down; mirrored when its direction points left on screen - not at once: around
@@ -279,12 +377,14 @@ Shader "Hidden/TankRig/Flash"
         }
         float4 L = _GF_Light[slice], S = _GF_Scatter[slice], K = _GF_Look[slice];
         float opacity = i.info.w;
-        // coverage: plain, or an alpha threshold that eats the thin parts first as the opacity drops (erosion)
-        float a = i.extra.w > 0.5 ? saturate(A.r - (1.0 - opacity)) : A.r * opacity;
+        // coverage: dissolving as the card goes (age01 = how far: the thin parts first, in patches), or the old alpha
+        // threshold driven by the opacity (extra.w = 1)
+        float a = i.extra.w > 0.5 ? saturate(A.r - (1.0 - opacity)) : A.r * opacity * Dissolve(A.r, i.info.y, i.wpos, i.info.z, i.wpos * 0.5 + float3(0.0, -_TimeParameters.x * 0.2, i.info.z));   // (a big card: patches, not grain)
         // a card baked against the ground (flat-bottomed where the gas met it), raised into the air: no hard bottom edge
-        if (i.extra2.w < 0.0 && i.extra.x < 19.5) a *= lerp(1.0, smoothstep(-1.0, -0.3, q.y), saturate(i.elev / 0.35));   // (- cards: the cloud)
+        int roleS = (int)(i.extra.x * 0.1 + 0.05);   // 0 alone, 1 side (+ top), 2 top, 3 end-on, 4 side (+ top, + end-on)
+        if (i.extra2.w < 0.0 && roleS != 2) a *= lerp(1.0, smoothstep(-1.0, -0.3, q.y), saturate(i.elev / 0.35));   // (- cards: the cloud)
         // the same edge on the ground, looked down on: low, the ground hides it; from higher up it would draw a ruler line
-        if (i.extra2.w < 0.0 && i.extra.x > 9.5 && i.extra.x < 19.5)
+        if (i.extra2.w < 0.0 && (roleS == 1 || roleS == 3 || roleS == 4))
         {
             float sv = abs(normalize(GetAbsolutePositionWS(float3(0, 0, 0)) - i.wpos).y);
             a *= lerp(1.0, smoothstep(-1.0, -0.45, q.y), smoothstep(0.15, 0.45, sv));
@@ -322,14 +422,38 @@ Shader "Hidden/TankRig/Flash"
         float ndl;
         if (lmode == 3)
         {
+            // (its baked normal was tried here in place of the sphere: the lumps of the baked cloud facing the sun lit up
+            // as round bright spots inside the cloud. The sphere stays; the cards overlap into one cloud instead.)
             // scatter: coverage as optical depth; forward scattering toward the sun; self-shadow; rim; self-occluded sky
             float tau = -log2(max(1.0 - a * L.w, 1e-4));
             float T = exp2(-tau);
-            float g = S.x, cosT = dot(toPart, -Ls);           // light travels sun -> particle -> camera
+            // the scattering angle: 1 = the light carries on toward the camera (the sun behind the cloud: forward
+            // scattering, the bright fringe), -1 = it comes back (the sun behind the camera). (Was dot(toPart, -Ls): the
+            // lobe and the rim lit the front-lit side instead.)
+            float g = S.x, cosT = dot(toPart, Ls);
             float hg = (1.0 + g) * rsqrt(max(1.0 + g * g - 2.0 * g * cosT, 1e-4));
             ndl = lerp(hg * hg * hg, 1.0, L.x) * (1.0 - g);   // normalised so g = 0 gives 1
+            // thick parts: the light seen there has been scattered many times, and that evens the lobe out (a thick cloud
+            // is bright with the sun behind the camera too); thin parts keep it (the bright fringe against the sun)
+            ndl = lerp(ndl, 1.0, saturate(tau * 0.35));
             float tauSun = tau * S.y * saturate(dot(sphereN, Ls) * 0.5 + 0.5);
-            ndl *= exp2(-tauSun) * 0.7 + exp2(-0.3 * tauSun) * 0.3;
+            float self = exp2(-tauSun) * 0.7 + exp2(-0.3 * tauSun) * 0.3;
+            if (_GF_SixWay.x > 0.0)
+            {
+                // six-way: how lit the gas seen here is from each side of the card, mixed by the sun's direction on the card
+                // (squared components: they add up to 1). A mirrored picture swaps its sides.
+                float3 D0 = lerp(SAMPLE_TEXTURE2D_ARRAY(_GF_AtlasD, sampler_GF_AtlasB, FrameUV(uvA, i.frame.x, slice), slice).rgb,
+                                 SAMPLE_TEXTURE2D_ARRAY(_GF_AtlasD, sampler_GF_AtlasB, FrameUV(uvB, i.frame.y, slice), slice).rgb, i.frame.z);
+                float3 E0 = lerp(SAMPLE_TEXTURE2D_ARRAY(_GF_AtlasE, sampler_GF_AtlasB, FrameUV(uvA, i.frame.x, slice), slice).rgb,
+                                 SAMPLE_TEXTURE2D_ARRAY(_GF_AtlasE, sampler_GF_AtlasB, FrameUV(uvB, i.frame.y, slice), slice).rgb, i.frame.z);
+                bool mx = (flip & 1u) != 0u, my = (flip & 2u) != 0u;
+                float rgt = mx ? E0.r : D0.r, lft = mx ? D0.r : E0.r;
+                float abv = my ? E0.g : D0.g, blw = my ? D0.g : E0.g;
+                float lx = dot(Ls, Vr), ly = dot(Ls, Vu), lz = dot(Ls, Vc);
+                float sw = lx * lx * (lx > 0.0 ? rgt : lft) + ly * ly * (ly > 0.0 ? abv : blw) + lz * lz * (lz > 0.0 ? D0.b : E0.b);
+                self = lerp(self, pow(max(sw, 1e-3), S.y), _GF_SixWay.x);   // (the slice's self-shadow setting still scales it)
+            }
+            ndl *= self;
             ndl *= FomSelf(i.wpos);   // the other particles between it and the sun
             ndl *= lerp(1.0 - T, 1.0, K.y);                   // thin parts do not glow at their outline
             float rim = smoothstep(K.z * 0.5, K.z, a) * smoothstep(K.z * 1.6, K.z, a) * saturate(cosT) * saturate(cosT);
@@ -402,11 +526,12 @@ Shader "Hidden/TankRig/Flash"
         if (t == 7)   // engine exhaust: thin, soft, thins out almost at once; grey-blue haze .. black soot
         {
             float r = length(uv);
-            float n = MBFbm(float3(uv * 1.4 + seed, seed * 0.3 + age * 0.9));
+            float n = MBFbm(float3(uv * 1.4 + seed, seed * 0.3 + age * 0.9)) + 0.3 * (MBFbm(i.wpos * 0.9 + float3(0, -_TimeParameters.x * 0.3, 0)) - 0.5);   // own shape at full strength, the shared field on top
             float d = smoothstep(1.0, 0.1, r + (n - 0.5) * 1.0);
-            float a = saturate(I * d * pow(saturate(1.0 - age), 1.8) * smoothstep(0.0, 0.08, age) * soft);
-            float3 nrm = normalize(UNITY_MATRIX_V[0].xyz * uv.x + UNITY_MATRIX_V[1].xyz * uv.y + UNITY_MATRIX_V[2].xyz * sqrt(saturate(1.0 - r * r)) * 0.8);
-            float ndl = saturate(dot(nrm, _GF_SunDir.xyz) * 0.5 + 0.5);
+            float e = 1.0 - pow(saturate(1.0 - age), 1.8);
+            float a = saturate(I * d * Dissolve(d, e, i.wpos, seed, float3(uv * 1.8 + seed, seed * 0.3 + age * 0.8)) * smoothstep(0.0, 0.08, age) * soft);
+            float3 nrm = CloudNormal(i.wpos, normalize(UNITY_MATRIX_V[0].xyz * uv.x + UNITY_MATRIX_V[1].xyz * uv.y + UNITY_MATRIX_V[2].xyz * sqrt(saturate(1.0 - r * r)) * 0.8), 0.8);
+            float ndl = saturate(dot(nrm, _GF_SunDir.xyz) * 0.5 + 0.5) * (1.0 + 0.1 * e);
             float soot = saturate(i.info2.x);
             float3 albedo = lerp(float3(0.60, 0.62, 0.68), float3(0.05, 0.045, 0.04), soot);
             // soot soaks up light inside the puff as well: its sunlit side stays dark
@@ -447,42 +572,67 @@ Shader "Hidden/TankRig/Flash"
             float n3 = MBNoise(wp * 6.5 + warp * 2.0 + 5.0);
             float body = exp(-r * r * 2.4);                                   // a soft body: neighbours blend, no rim
             float dens = body * 1.35 + (n1 - 0.5) * 1.3 + (n2 - 0.5) * 0.6 + (n3 - 0.5) * 0.35;
-            float thr = tt * tt * 0.6 + (1.0 - body) * 0.3;                   // eaten from the thin parts as it dissipates, most at the edge (wisps)
+            float thr = tt * tt * 0.6 + (1.0 - body) * 0.3 + (n1 - 0.5) * 0.45 * tt;   // eaten from the thin parts as it dissipates, most at the edge (wisps), in patches
             float d = saturate((dens - thr) * 1.6) * smoothstep(1.0, 0.55, r);   // translucent inside, not a solid lump
             float softD = saturate((sceneZ - i.viewDepth) / 1.2);
             float hold = i.extra.x;
             float fade = hold > 0.0 ? 1.0 - smoothstep(hold, 1.0, tt) : 1.0;
             float a = saturate(I * d * fade * smoothstep(0.0, 0.008, tt) * softD);   // there at once (with the shot), not faded in
             float3 V0 = UNITY_MATRIX_V[0].xyz, V1 = UNITY_MATRIX_V[1].xyz, V2 = UNITY_MATRIX_V[2].xyz;
-            float3 nrm = normalize(V0 * (uv.x + warp.x * 0.9) + V1 * (uv.y + warp.y * 0.9) + V2 * sqrt(saturate(1.0 - r * r)) * 0.6);   // (lumps lit as lumps)
-            float ndl = saturate(dot(nrm, _GF_SunDir.xyz) * 0.65 + 0.35);
-            float ao = lerp(0.5, 1.0, saturate(uv.y * 0.5 + 0.5)) * lerp(0.65, 1.0, n1);   // the underside and the folds are darker
+            float3 nrm = normalize(V0 * (uv.x + warp.x * 0.9) + V1 * (uv.y + warp.y * 0.9) + V2 * sqrt(saturate(1.0 - r * r)) * 0.6);
+            nrm = CloudNormal(wp, nrm, 0.5);   // the lumps of the shared field mixed with the puff's own roundness
+            float ndl = saturate(dot(nrm, _GF_SunDir.xyz) * 0.6 + 0.4) * (1.0 + 0.1 * tt);
+            float ao = lerp(0.8, 1.0, saturate(uv.y * 0.5 + 0.5)) * lerp(0.65, 1.0, n1);   // the folds are darker (the puff's own underside only a little)
             float3 albedo = saturate(i.info2.xyz) * (0.84 + 0.22 * n2 + 0.12 * n3);
             float3 col = albedo * (_GF_SunLux.rgb * ndl * FomSelf(i.wpos) / PI + _GF_Ambient.rgb * 0.85 * ao);
             return float4(col * a * ex, a);
+        }
+        if (t == 15) discard;   // a shell's haze trail: only in the heat-haze pass
+        if (t == 14)   // a shell in flight: a faint dark smear (it is there for a sliver of the exposure only)
+        {
+            float x = uv.y, y = uv.x;
+            float m = exp(-y * y * 2.5) * smoothstep(0.0, 0.2, x) * smoothstep(1.0, 0.9, x);
+            float a = saturate(I * m * soft);
+            float3 col = 0.09 * (_GF_SunLux.rgb * saturate(_GF_SunDir.y * 0.5 + 0.5) / PI + _GF_Ambient.rgb * 0.8);
+            return float4(col * a * ex, a);
+        }
+        if (t == 13)   // tracer: the burning round smeared over the shutter time - white-hot core, its colour round it
+        {
+            float x = uv.y, y = uv.x * 3.0;   // along 0 tail .. 1 head; across in core widths (the quad is 3 wide)
+            float core = exp(-y * y * 3.0);
+            float halo = exp(-y * y * 0.45) * 0.3;
+            float ends = smoothstep(0.0, 0.12, x) * smoothstep(1.0, 0.94, x);
+            float3 tint = saturate(i.extra.xyz);
+            // the core is hot but still coloured (a bright tracer saturates to its colour's light tint, not to white);
+            // the halo is the colour itself
+            float3 col = lerp(tint, float3(1.0, 0.95, 0.85), 0.3) * core + tint * tint * halo;
+            return float4(col * (I * ends * ex), 0);
         }
         if (t == 12)   // jet smoke out of the bore: a soft streak stretched by its speed, bluish white, greying as it cools
         {
             float x = uv.x, y = uv.y;   // across -1..1, along 0 head .. 1 tail
             float n = MBFbm(float3(x * 1.4 + seed, y * 2.5 - age * 2.0, seed * 0.3));
-            float d = smoothstep(1.0, 0.1, abs(x) + (n - 0.5) * 0.7) * smoothstep(0.0, 0.12, y) * smoothstep(1.0, 0.7, y);   // even along it: the streaks join
-            float a = saturate(I * d * pow(saturate(1.0 - age), 1.3) * smoothstep(0.0, 0.05, age) * soft);
-            float ndl = saturate(_GF_SunDir.y * 0.4 + 0.6);
-            float3 albedo = lerp(float3(0.56, 0.58, 0.64), float3(0.48, 0.48, 0.50), saturate(age * 1.5));
+            float d = smoothstep(1.0, 0.1, abs(x) + (n - 0.5) * 1.1) * smoothstep(0.0, 0.2, y) * smoothstep(1.0, 0.6, y);   // soft, ragged: the streaks join into one plume
+            float eB = 1.0 - pow(saturate(1.0 - age), 1.3);
+            float a = saturate(I * d * Dissolve(d, eB, i.wpos, seed, float3(x * 1.6 + seed, y * 3.0 - age * 2.0, seed * 0.7)) * smoothstep(0.0, 0.05, age) * soft);
+            float ndl = saturate(_GF_SunDir.y * 0.4 + 0.6) * (1.0 + 0.1 * eB);
+            float3 albedo = lerp(float3(0.50, 0.51, 0.54), float3(0.42, 0.42, 0.43), saturate(age * 1.5));   // propellant smoke: grey, not white
             float3 col = albedo * (_GF_SunLux.rgb * ndl * FomSelf(i.wpos) / PI + _GF_Ambient.rgb * 0.9);
             return float4(col * a * ex, a);
         }
         if (t == 8)   // track dust: a big soft puff the colour of the ground (axis = albedo), swells and thins out
         {
             float r = length(uv);
-            float n = MBFbm(float3(uv * 1.3 + seed, seed * 0.3 + age * 0.5));
+            // the shape's noise half its own, half fixed in the world (neighbours share their lumps)
+            float n = MBFbm(float3(uv * 1.3 + seed, seed * 0.3 + age * 0.5)) + 0.3 * (MBFbm(i.wpos * 0.45 + float3(0, -_TimeParameters.x * 0.1, 0)) - 0.5);   // (averaging the two halved the variation: round balls)
             float d = smoothstep(1.0, 0.15, r + (n - 0.5) * 0.9);
             float softD = saturate((sceneZ - i.viewDepth) / 1.2);   // big puffs: a wide soft fade where they meet the ground
-            // fade: from birth (track dust), or held a while first (blast dust: extra.x = share of the life it holds)
+            // how far it has gone: from birth (track dust), or held a while first (blast dust: extra.x = share of the life it holds)
             float fade = i.extra.x > 0.0 ? 1.0 - smoothstep(i.extra.x, 1.0, age) : pow(saturate(1.0 - age), 1.3);
-            float a = saturate(I * d * fade * smoothstep(0.0, 0.05, age) * softD);
-            float3 nrm = normalize(UNITY_MATRIX_V[0].xyz * uv.x + UNITY_MATRIX_V[1].xyz * uv.y + UNITY_MATRIX_V[2].xyz * sqrt(saturate(1.0 - r * r)) * 0.8);
-            float ndl = saturate(dot(nrm, _GF_SunDir.xyz) * 0.5 + 0.5);
+            float e = 1.0 - fade;
+            float a = saturate(I * d * Dissolve(d, e, i.wpos, seed, float3(uv * 2.0 + seed, seed * 0.3 + age * 0.7)) * smoothstep(0.0, 0.05, age) * softD);
+            float3 nrm = CloudNormal(i.wpos, normalize(UNITY_MATRIX_V[0].xyz * uv.x + UNITY_MATRIX_V[1].xyz * uv.y + UNITY_MATRIX_V[2].xyz * sqrt(saturate(1.0 - r * r)) * 0.8), 0.35);
+            float ndl = saturate(dot(nrm, _GF_SunDir.xyz) * 0.5 + 0.5) * (1.0 + 0.1 * e);   // thinning: less self-shadow, brighter
             float3 albedo = saturate(i.info2.xyz) * (0.9 + 0.2 * n);
             float3 col = albedo * (_GF_SunLux.rgb * ndl * FomSelf(i.wpos) / PI + _GF_Ambient.rgb * 0.9);
             return float4(col * a * ex, a);
@@ -490,11 +640,12 @@ Shader "Hidden/TankRig/Flash"
         if (t == 5)   // smoke puff: grey, lit by the sun and the sky, thins out as it swells
         {
             float r = length(uv);
-            float n = MBFbm(float3(uv * 1.7 + seed, seed * 0.3 + age * 0.6));
+            float n = MBFbm(float3(uv * 1.7 + seed, seed * 0.3 + age * 0.6)) + 0.3 * (MBFbm(i.wpos * 0.6 + float3(0, -_TimeParameters.x * 0.15, 0)) - 0.5);
             float d = smoothstep(1.0, 0.2, r + (n - 0.5) * 0.9);
-            float a = saturate(I * d * pow(saturate(1.0 - age), 1.4) * smoothstep(0.0, 0.06, age) * soft);
-            float3 nrm = normalize(UNITY_MATRIX_V[0].xyz * uv.x + UNITY_MATRIX_V[1].xyz * uv.y + UNITY_MATRIX_V[2].xyz * sqrt(saturate(1.0 - r * r)) * 0.8);
-            float ndl = saturate(dot(nrm, _GF_SunDir.xyz) * 0.6 + 0.4);
+            float e = 1.0 - pow(saturate(1.0 - age), 1.4);
+            float a = saturate(I * d * Dissolve(d, e, i.wpos, seed, float3(uv * 2.0 + seed, seed * 0.3 + age * 0.7)) * smoothstep(0.0, 0.06, age) * soft);
+            float3 nrm = CloudNormal(i.wpos, normalize(UNITY_MATRIX_V[0].xyz * uv.x + UNITY_MATRIX_V[1].xyz * uv.y + UNITY_MATRIX_V[2].xyz * sqrt(saturate(1.0 - r * r)) * 0.8), 0.6);
+            float ndl = saturate(dot(nrm, _GF_SunDir.xyz) * 0.6 + 0.4) * (1.0 + 0.1 * e);
             float3 albedo = lerp(float3(0.50, 0.48, 0.45), float3(0.44, 0.44, 0.46), n);   // propellant smoke: grey, a little brown
             float3 col = albedo * (_GF_SunLux.rgb * ndl * FomSelf(i.wpos) / PI + _GF_Ambient.rgb * 0.9);
             return float4(col * a * ex, a);
@@ -513,11 +664,19 @@ Shader "Hidden/TankRig/Flash"
     }
 
     // half resolution: against the half-size depth (no hardware depth test: the soft fade is the depth test)
-    float4 FragHalf(V2F i) : SV_Target
+    // (second target, added up: the optical depth of the smoke puffs for the cloud lighting, and of everything)
+    bool IsPuff(int t) { return t == 5 || t == 7 || t == 8; }   // (not the bore's jet: its streaks banded the slope)
+    struct HalfOut { float4 c : SV_Target0; float2 d : SV_Target1; };
+    HalfOut FragHalf(V2F i)
     {
         float sceneZ = LOAD_TEXTURE2D_X(_GF_HalfDepth, int2(i.positionCS.xy)).x;
         if (i.viewDepth > sceneZ + 0.02) discard;
-        return Shade(i, sceneZ);
+        HalfOut o;
+        o.c = Shade(i, sceneZ);
+        float tau = -log(1.0 - min(o.c.a, 0.995));
+        int t = (int)(i.info.x + 0.5);
+        o.d = float2(IsPuff(t) ? tau : 0.0, tau);
+        return o;
     }
 
     // ---- half-size depth: each texel keeps the nearest or the farthest of its 2x2 block, alternating (checkerboard)
@@ -561,7 +720,28 @@ Shader "Hidden/TankRig/Flash"
             acc += c * w; wsum += w;
             if (dz < bestD) { bestD = dz; best = c; }
         }
-        return wsum > 1e-4 ? acc / wsum : best;                // none matches: the nearest depth
+        float4 res = wsum > 1e-4 ? acc / wsum : best;          // none matches: the nearest depth
+        if (_GF_Defer.x > 0.5 && res.a < 0.999)
+        {
+            // cloud lighting: the cover of the smoke puffs, blurred (a mip), as a height field on the screen - its slope
+            // is the cloud's outline turning away. Lit relative to a flat cloud facing the camera (what the puffs were lit
+            // as), so the total stays about the same and only the sides change.
+            float2 uv = (float2(px) + 0.5) * _ScreenSize.zw * _RTHandleScale.xy;
+            float lod = _GF_Defer.w;
+            float2 d = exp2(lod + 1.0) * _ScreenSize.zw * _RTHandleScale.xy;   // one texel of that mip (half size: x2)
+            float cl = 1.0 - exp(-SAMPLE_TEXTURE2D_X_LOD(_GF_Dens, s_linear_clamp_sampler, uv - float2(d.x, 0), lod).r);
+            float cr = 1.0 - exp(-SAMPLE_TEXTURE2D_X_LOD(_GF_Dens, s_linear_clamp_sampler, uv + float2(d.x, 0), lod).r);
+            float cu = 1.0 - exp(-SAMPLE_TEXTURE2D_X_LOD(_GF_Dens, s_linear_clamp_sampler, uv - float2(0, d.y), lod).r);   // (screen rows run down)
+            float cd = 1.0 - exp(-SAMPLE_TEXTURE2D_X_LOD(_GF_Dens, s_linear_clamp_sampler, uv + float2(0, d.y), lod).r);
+            float3 nv = normalize(float3(-(cr - cl) * 0.5 * _GF_Defer.y, -(cu - cd) * 0.5 * _GF_Defer.y, 1.0));
+            float3 lv = mul((float3x3)UNITY_MATRIX_V, _GF_SunDir.xyz);   // view space: z toward the camera
+            float f = (0.45 + 0.55 * dot(nv, lv)) / max(0.45 + 0.55 * lv.z, 0.3);
+            f = clamp(f, 0.35, 1.8);
+            float2 d0 = SAMPLE_TEXTURE2D_X_LOD(_GF_Dens, s_linear_clamp_sampler, uv, 0).rg;
+            float share = saturate(d0.r / max(d0.g, 1e-4));                // how much of what is here is smoke puffs
+            res.rgb *= lerp(1.0, f, _GF_Defer.z * share);
+        }
+        return res;
     }
 
     // ---- Fourier opacity map: the soft particles seen from the sun (cards facing it), optical depth as a series in depth
@@ -581,7 +761,7 @@ Shader "Hidden/TankRig/Flash"
         float2 c = cs[vid % 6];
         int t = (int)(p.type + 0.5);
         V2S o = (V2S)0;
-        if (!CastsShadow(t) || p.intensity <= 0.0 || (t == 10 && p.extra.x > 19.5)) { o.positionCS = float4(0, 0, -2, 1); return o; }   // (top-down cards: the side-on one shades)
+        if (!CastsShadow(t) || p.intensity <= 0.0 || (t == 10 && (((int)(p.extra.x * 0.1 + 0.05)) == 2 || ((int)(p.extra.x * 0.1 + 0.05)) == 3))) { o.positionCS = float4(0, 0, -2, 1); return o; }   // (top-down and end-on cards: the side-on one shades)
         float size = p.width * (1.0 + p.grow * ((t == 8 && p.extra.y > 0.5) ? sqrt(p.age01) : p.age01));   // billowing dust: fast, then slow
         float2 cc = c;
         if (t == 10)
@@ -597,7 +777,7 @@ Shader "Hidden/TankRig/Flash"
         float3 q = FomUVZ(P);
         o.positionCS = float4(q.xy * 2.0 - 1.0, 0.5, 1.0);
         o.uv = c;
-        o.info = float4(t, p.age01, p.seed, p.intensity * (t == 10 && p.extra.z > 0.0 ? 0.3 : 1.0));   // glowing gas (the fireball) hardly shades
+        o.info = float4(t, p.age01, p.seed, p.intensity * (t == 10 && p.extra.z > 0.0 ? 0.3 : 1.0) * (t == 10 ? 1.0 - p.age01 : 1.0));   // glowing gas (the fireball) hardly shades; a dissolving card less and less
         o.z = saturate(FomUVZ(p.pos).z);
         return o;
     }
@@ -645,16 +825,85 @@ Shader "Hidden/TankRig/Flash"
         if (t == 7) heat = saturate(1.0 - age * 2.5) * 0.6;                         // exhaust, near the outlet
         else if (t == 4 || t == 0) heat = saturate(1.0 - age) * 1.0;                 // flame
         else if (t == 10 && i.extra.z > 0.0) heat = saturate(1.0 - age * 1.5) * 0.8; // the fireball
+        else if (t == 15) heat = I * i.uv.y * i.uv.y;                                 // behind a shell: strongest right behind it
         if (heat <= 0.0) discard;
         float sceneZ = LinearEyeDepth(LoadCameraDepth(int2(i.positionCS.xy * 4.0)), _ZBufferParams);
         if (i.viewDepth > sceneZ) discard;
-        float r = length(i.uv);
+        float r = t == 15 ? abs(i.uv.x) : length(i.uv);   // (a trail: across it only)
         float w = smoothstep(1.0, 0.3, r) * heat;
         float tt = _TimeParameters.x;
         float2 n = float2(MBNoise(float3(i.uv * 2.5 + seed, tt * 3.0)), MBNoise(float3(i.uv * 2.5 + seed + 7.3, tt * 3.0 + 3.1))) - 0.5;
         float amp = 0.006 / max(i.viewDepth * 0.15, 1.0);   // a few pixels, less far away
         return float4(n * amp * w, w, 0);
     }
+    // ---- shock waves: the light path through each cone, its screen gradient = the offset (pixels), added up
+    float4 FragShock(V2F i) : SV_Target
+    {
+        float3 camAbs = GetAbsolutePositionWS(float3(0, 0, 0));
+        float3 rd = normalize(i.wpos - camAbs);
+        float3 d = normalize(i.info2.xyz);   // the cone's axis, back from the apex
+        float3 A = i.extra2.xyz;             // the apex (absolute world)
+        float tanT = i.extra.x, Lc = i.extra.y, contrast = i.extra.z, I = i.info.w;
+        float cos2 = 1.0 / (1.0 + tanT * tanT);
+        float3 co = camAbs - A;
+        float kd = dot(rd, d), s0 = dot(co, d);
+        // inside the cone: (v.d)^2 >= cos^2 |v|^2 on the side the axis points (v = point - apex)
+        float qa = kd * kd - cos2, qb = 2.0 * (kd * s0 - cos2 * dot(rd, co)), qc = s0 * s0 - cos2 * dot(co, co);
+        float sceneZ = LinearEyeDepth(LoadCameraDepth(int2(i.positionCS.xy)), _ZBufferParams);
+        float tScene = sceneZ / max(dot(rd, -UNITY_MATRIX_V[2].xyz), 1e-4);
+        // how far back along the cone this pixel looks (the ray's closest approach to the axis): the shock weakens
+        // further back (outside the cone too, so the line just outside it fades the same way)
+        float sAx = (s0 - kd * dot(rd, co)) / max(1.0 - kd * kd, 1e-4);
+        float wAx = saturate(1.0 - sAx / Lc) * step(-0.5, sAx);
+        float path = 0.0;
+        float disc = qb * qb - 4.0 * qa * qc;
+        if (disc > 0.0 && abs(qa) > 1e-7)
+        {
+            float sq = sqrt(disc);
+            float t1 = (-qb - sq) / (2.0 * qa), t2 = (-qb + sq) / (2.0 * qa);
+            float lo = min(t1, t2), hi = max(t1, t2);
+            float ta, tb;
+            if (qa < 0.0) { ta = lo; tb = hi; }                     // across the cone: inside between the two
+            else if (kd > 0.0) { ta = hi; tb = 1e7; }               // along it, the way it opens: inside past the far one
+            else { ta = -1e7; tb = lo; }
+            // the right one of the two nappes, and the cone's length (0 <= s <= Lc along the axis)
+            if (abs(kd) > 1e-6)
+            {
+                float tA = -s0 / kd, tB = (Lc - s0) / kd;
+                ta = max(ta, min(tA, tB)); tb = min(tb, max(tA, tB));
+            }
+            else if (s0 < 0.0 || s0 > Lc) tb = ta;
+            // in front of the camera, not behind what is there - except the shell itself on the axis (its own surface
+            // would cut the path and draw its outline)
+            float3 hitS = co + rd * tScene;
+            bool own = length(hitS - d * dot(hitS, d)) < 0.12 && dot(hitS, d) < 1.5;
+            ta = max(ta, 0.0); tb = own ? tb : min(tb, tScene);
+            if (tb > ta)
+            {
+                path = tb - ta;
+            }
+        }
+        // metres per pixel at the cone; the path's change per metre across the screen (sharp at the edges)
+        float pw = max(i.viewDepth, 0.1) * 2.0 / max(abs(UNITY_MATRIX_P[1][1]) * _ScreenSize.y, 1.0);
+        float2 slope = float2(ddx(path), ddy(path)) / pw;
+        float fade = I * saturate(1.0 - i.viewDepth / 600.0);
+        fade *= wAx;
+        float2 off = clamp(slope * 1.4, -6.0, 6.0) * fade;
+        // a shadowgraph's pair of lines: dark just outside the shock, light just inside it
+        float edge = contrast * saturate(length(slope) / 6.0) * fade * (path > 0.0 ? -0.6 : 1.0);
+        if (dot(off, off) < 1e-4 && abs(edge) < 1e-4) discard;
+        return float4(off, edge, 1.0);
+    }
+    float4 FragShockApply(VF i) : SV_Target
+    {
+        int2 px = int2(i.positionCS.xy);
+        float4 h = LOAD_TEXTURE2D_X(_GF_Shock, px);
+        if (h.a < 0.5) discard;
+        float2 uv = (float2(px) + 0.5 + h.xy * _GF_ShockK) * _ScreenSize.zw;
+        float3 c = SAMPLE_TEXTURE2D_X_LOD(_GF_SceneCopy, s_linear_clamp_sampler, uv * _RTHandleScale.xy, 0).rgb;
+        return float4(c * (1.0 - clamp(h.z * _GF_ShockK, -0.6, 0.9)), 1.0);
+    }
+
     float4 FragHazeApply(VF i) : SV_Target
     {
         int2 px = int2(i.positionCS.xy);
@@ -693,7 +942,8 @@ Shader "Hidden/TankRig/Flash"
         {
             Name "GunFlashHalf"
             ZWrite Off ZTest Always Cull Off
-            Blend One OneMinusSrcAlpha, Zero OneMinusSrcAlpha
+            Blend 0 One OneMinusSrcAlpha, Zero OneMinusSrcAlpha
+            Blend 1 One One
             HLSLPROGRAM
                 #pragma vertex VertP
                 #pragma fragment FragHalf
@@ -748,6 +998,26 @@ Shader "Hidden/TankRig/Flash"
             HLSLPROGRAM
                 #pragma vertex VertFS
                 #pragma fragment FragHazeApply
+            ENDHLSL
+        }
+        Pass   // 8: shock-wave offsets (full size, added up)
+        {
+            Name "Shock"
+            ZWrite Off ZTest Always Cull Off
+            Blend One One
+            HLSLPROGRAM
+                #pragma vertex VertP
+                #pragma fragment FragShock
+            ENDHLSL
+        }
+        Pass   // 9: the scene read through the shock waves
+        {
+            Name "ShockApply"
+            ZWrite Off ZTest Always Cull Off
+            Blend Off
+            HLSLPROGRAM
+                #pragma vertex VertFS
+                #pragma fragment FragShockApply
             ENDHLSL
         }
     }

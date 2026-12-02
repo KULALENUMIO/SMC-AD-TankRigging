@@ -9,15 +9,18 @@ namespace TankRig.FX
     public class FlashAtlasAsset : ScriptableObject
     {
         public Texture2DArray A, B, C;
+        /// <summary>Six-way lighting (optional, half size): D how lit from the right / above / the camera's side, E from the left / below / behind.</summary>
+        public Texture2DArray D, E;
         public string[] sliceNames = new string[0];
         public Vector4[] grid = new Vector4[0], light = new Vector4[0], scatter = new Vector4[0], look = new Vector4[0];
         public Vector4[] timing = new Vector4[0], place = new Vector4[0];   // see FlashAtlas.timing / place
         public int[] top = new int[0];   // see FlashAtlas.top
+        public int[] end = new int[0];   // see FlashAtlas.end
         [TextArea] public string notes;
 
         public FlashAtlas ToAtlas()
         {
-            var at = new FlashAtlas { A = A, B = B, C = C };
+            var at = new FlashAtlas { A = A, B = B, C = C, D = D, E = E, names = sliceNames ?? new string[0] };
             for (int i = 0; i < FlashAtlas.MaxSlices; i++)
             {
                 if (i < grid.Length) at.grid[i] = grid[i];
@@ -27,6 +30,7 @@ namespace TankRig.FX
                 if (i < timing.Length) at.timing[i] = timing[i];
                 if (i < place.Length) at.place[i] = place[i];
                 if (i < top.Length) at.top[i] = top[i];
+                if (end != null && i < end.Length) at.end[i] = end[i];
             }
             return at;
         }

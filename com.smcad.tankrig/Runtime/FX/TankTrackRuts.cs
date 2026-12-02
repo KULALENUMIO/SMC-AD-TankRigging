@@ -409,7 +409,7 @@ namespace TankRig.FX
 
         float GroundY(Vector3 p, Transform ignore)
         {
-            var terr = Terrain.activeTerrain;
+            var terr = GroundLook.TerrainAt(p);   // (activeTerrain may be another, lower terrain under this one)
             if (terr) return terr.SampleHeight(p) + terr.transform.position.y;
             float best = float.MaxValue, y = float.NegativeInfinity;
             int n = Physics.RaycastNonAlloc(p + Vector3.up * 1.5f, Vector3.down, GroundLook.Hits, 4f, ~0, QueryTriggerInteraction.Ignore);   // no garbage per frame

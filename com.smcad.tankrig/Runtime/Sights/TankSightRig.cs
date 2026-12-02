@@ -32,7 +32,8 @@ namespace TankRig.Sights
         public int Active { get; private set; } = -1;
         public TankSight Current => Active >= 0 && Active < list.Count ? list[Active] : null;
         public IReadOnlyList<TankSight> Sights => list;
-        public AmmoType Ammo => ammo != null && ammo.Length > 0 ? ammo[Mathf.Clamp(ammoIndex, 0, ammo.Length - 1)] : null;
+        /// <summary>The round loaded in the main gun (the tank's), else the selected fire-control table.</summary>
+        public AmmoType Ammo => tank && tank.CurrentAmmo != null ? tank.CurrentAmmo : ammo != null && ammo.Length > 0 ? ammo[Mathf.Clamp(ammoIndex, 0, ammo.Length - 1)] : null;
 
         /// <summary>Last laser range in metres (0 = no return).</summary>
         public float LaserRange { get; private set; }
@@ -218,6 +219,7 @@ namespace TankRig.Sights
             if (Cursor.lockState != CursorLockMode.Locked) { input.look = Vector2.zero; input.scroll = 0f; }
 
             if (input.ammoSelect > 0 && ammo != null && input.ammoSelect <= ammo.Length) ammoIndex = input.ammoSelect - 1;
+            SyncTable();
             if (input.lase) Lase();
             s.Steer(input, dt);
         }
@@ -334,6 +336,42 @@ namespace TankRig.Sights
             {
                 if (!tank) return 0f;
                 return 90f - Vector3.Angle(tank.transform.up, GunDirection);
+            }
+        }
+
+        /// <summary>The range-scale table that matches the tank's loaded round (so the reticle marks the round in the gun).</summary>
+        void SyncTable()
+        {
+            var cur = tank ? tank.CurrentAmmo : null;
+            if (cur == null || ammo == null) return;
+            // the same name, else a name starting the same of the same kind ("HE" is not "HEAT"), else the first of the kind
+            int byPrefix = -1, byKind = -1;
+            bool named = !string.IsNullOrEmpty(cur.name);
+            for (int i = 0; i < ammo.Length; i++)
+            {
+                var a = ammo[i];
+                if (a == null) continue;
+                if (named && a.name == cur.name) { ammoIndex = i; return; }
+                if (a.kind != cur.kind) continue;
+                if (byPrefix < 0 && named && !string.IsNullOrEmpty(a.name) && (cur.name.StartsWith(a.name) || a.name.StartsWith(cur.name))) byPrefix = i;
+                if (byKind < 0 && a.kind != ShellKind.MachineGun) byKind = i;
+            }
+            if (byPrefix >= 0) ammoIndex = byPrefix;
+            else if (byKind >= 0) ammoIndex = byKind;
+        }
+
+        /// <summary>
+        /// Where the main gun's round will go: the gun's direction less the fire control's raise for the drop. A sight
+        /// fixed to the gun looks along this, so its centre stays on the point the round will hit.
+        /// </summary>
+        public Vector3 SightLine
+        {
+            get
+            {
+                Vector3 d = GunDirection;
+                if (!tank || Mathf.Abs(tank.SuperelevationDeg) < 1e-4f) return d;
+                Vector3 right = Vector3.Cross(tank.transform.up, d);
+                return right.sqrMagnitude < 1e-6f ? d : Quaternion.AngleAxis(tank.SuperelevationDeg, right.normalized) * d;
             }
         }
 

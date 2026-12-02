@@ -13,11 +13,31 @@ namespace TankRig.FX
         /// <summary>Shared hit buffer for the effects' ground lookups (main thread only).</summary>
         public static readonly RaycastHit[] Hits = new RaycastHit[32];
 
+        static readonly List<Terrain> terrains = new List<Terrain>();
+
+        /// <summary>The terrain whose surface is the ground at p: of the active terrains covering p (x/z), the highest
+        /// one there. Terrain.activeTerrain is just one of them - wrong when a scene has several (e.g. a far, lower
+        /// backdrop terrain under the near one). Null when no terrain covers p.</summary>
+        public static Terrain TerrainAt(Vector3 p)
+        {
+            Terrain.GetActiveTerrains(terrains);
+            Terrain best = null; float bestY = float.MinValue;
+            foreach (var t in terrains)
+            {
+                if (!t || !t.terrainData) continue;
+                var o = t.transform.position; var s = t.terrainData.size;
+                if (p.x < o.x || p.z < o.z || p.x > o.x + s.x || p.z > o.z + s.z) continue;
+                float y = t.SampleHeight(p) + o.y;
+                if (y > bestY) { bestY = y; best = t; }
+            }
+            return best;
+        }
+
         /// <summary>A new HDRP/Lit material that looks like the ground at 'at' (caller destroys it).</summary>
         public static Material BaseMaterial(Vector3 at, Transform ignore)
         {
             Material baseMat = null;
-            var ter = Terrain.activeTerrain;
+            var ter = TerrainAt(at);
             if (ter && ter.terrainData && ter.terrainData.terrainLayers != null && ter.terrainData.terrainLayers.Length > 0)
             {
                 var layer = DominantLayer(ter, at);

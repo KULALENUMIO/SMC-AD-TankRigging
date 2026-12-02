@@ -13,7 +13,7 @@ namespace TankRig
             public float power;          // gun power (1 = standard main gun)
             public TankSecondaryTurret secondary; // null for the main gun
             public bool hit;
-            public RaycastHit hitInfo;   // where the straight shot line hits (when hit)
+            public RaycastHit hitInfo;   // where the straight shot line meets something (a forecast: the shell lands later, see RoundImpacted)
         }
 
         /// <summary>One machine gun round, for custom effects.</summary>
@@ -31,6 +31,41 @@ namespace TankRig
         public event System.Action<TankController, GunShot> GunFired;
         /// <summary>Raised for every machine gun round (also machine-gun secondary turrets).</summary>
         public event System.Action<TankController, RoundShot> RoundFired;
+        /// <summary>Raised when one of this tank's rounds lands or ricochets (main gun, secondary guns, machine guns).
+        /// The rounds really fly (TankBallistics): this comes the flight time after the shot.</summary>
+        public event System.Action<TankController, RoundImpact> RoundImpacted;
+
+        /// <summary>One of this tank's rounds landed: the built-in hit effects, then <see cref="RoundImpacted"/>.</summary>
+        internal void OnRoundImpact(RoundImpact imp)
+        {
+            if (builtInEffects && !externalImpacts && !imp.ricochet)
+            {
+                switch (imp.source)
+                {
+                    case RoundSource.MainGun:
+                        Emit(impactDust, imp.point, 30);
+                        Emit(impactSparks, imp.point, 20);
+                        break;
+                    case RoundSource.Secondary:
+                    {
+                        float fx = imp.round != null ? Mathf.Clamp(imp.round.caliberMm / 60f, 0.2f, 1f) : 0.5f;
+                        Emit(impactDust, imp.point, Mathf.CeilToInt(30 * fx));
+                        Emit(impactSparks, imp.point, Mathf.CeilToInt(20 * fx));
+                        break;
+                    }
+                    default:
+                    {
+                        float s = 1f;
+                        foreach (var mg in machineGuns) if (mg != null && mg.spec != null && mg.spec.round == imp.round) { s = Mathf.Max(0f, mg.spec.impactScale); break; }
+                        Emit(impactDust, imp.point, Mathf.RoundToInt(2 * s));
+                        Emit(impactSparks, imp.point, Mathf.RoundToInt(3 * s));
+                        break;
+                    }
+                }
+            }
+            else if (builtInEffects && !externalImpacts && imp.ricochet) Emit(impactSparks, imp.point, 2);
+            RoundImpacted?.Invoke(this, imp);
+        }
 
         void InitWeapons()
         {
@@ -136,41 +171,47 @@ namespace TankRig
             if (builtInEffects && !externalGunFlashes && st.muzzleSmoke) st.muzzleSmoke.Play(true);
             if (aimCamera) aimCamera.Shake(0.4f * p);
             Kick(st.muzzle, p);
-            float fx = Mathf.Clamp(p, 0.2f, 1f);
             bool didHit = TankPhysics.Raycast(st.muzzle.position, st.muzzle.forward, st.range, groundMask, transform, out RaycastHit hit);
-            if (didHit && builtInEffects)
+            // the round: the gun's own, or (left at the 30 mm default, or unset) the model nearest its calibre
+            var rd = st.round;
+            if (rd == null || rd.muzzleVelocity <= 0f || (rd.model == RoundModel.Cannon30x173 && RoundSpec.ModelFor(st.caliberMm) != RoundModel.Cannon30x173))
+                rd = st.round = RoundSpec.Preset(RoundSpec.ModelFor(st.caliberMm));
+            TankBallistics.Fire(new RoundLaunch
             {
-                Emit(impactDust, hit.point, Mathf.CeilToInt(30 * fx));
-                Emit(impactSparks, hit.point, Mathf.CeilToInt(20 * fx));
-            }
+                position = st.muzzle.position, direction = st.muzzle.forward, speed = rd.muzzleVelocity, dragK = rd.DragK,
+                maxDistance = Mathf.Max(st.range, 100f), source = RoundSource.Secondary, owner = this, ignore = transform, mask = groundMask,
+                round = rd, tracer = st.Feed.NextIsTracer(rd), inheritVelocity = OwnVelocity(st.muzzle.position),
+            });
             GunFired?.Invoke(this, new GunShot { muzzle = st.muzzle, power = p, secondary = st, hit = didHit, hitInfo = hit });
         }
 
-        /// <summary>One machine-gun round: spread, tracer every N-th round, muzzle flash, hit effects.</summary>
+        /// <summary>One machine-gun round: spread, the tracers of the belt, muzzle flash; the round flies (TankBallistics)
+        /// and its hit effects come when it lands.</summary>
         void FireRound(Transform p, MachineGunSpec spec, ParticleSystem tracer, ParticleSystem flashFx, GunFeed feed)
         {
             Vector3 dir = Spread(p.forward, spec.spread);
+            var rd = spec.Round;
             bool isTracer = feed.NextIsTracer(spec);
-            if (builtInEffects && tracer && isTracer)
+            TankBallistics.Fire(new RoundLaunch
             {
-                float speed = Mathf.Max(10f, spec.tracerSpeed);
+                position = p.position, direction = dir, speed = rd.muzzleVelocity, dragK = rd.DragK,
+                maxDistance = Mathf.Max(spec.range, 50f), source = RoundSource.MachineGun, owner = this, ignore = transform, mask = groundMask,
+                round = rd, tracer = isTracer, inheritVelocity = OwnVelocity(p.position),
+            });
+            if (builtInEffects && !externalTracers && tracer && isTracer)
+            {
+                float speed = Mathf.Max(10f, rd.muzzleVelocity);
                 var ep = new ParticleSystem.EmitParams
                 {
                     position = p.position,
                     velocity = dir * speed,
-                    startLifetime = Mathf.Clamp(spec.range / speed, 0.1f, 6f),
+                    startLifetime = Mathf.Clamp(Mathf.Min(spec.range, rd.tracerBurnout) / speed, 0.1f, 6f),
                     applyShapeToPosition = false,
                 };
                 tracer.Emit(ep, 1);
             }
             if (builtInEffects && !externalGunFlashes && flashFx) flashFx.Emit(1);
-            bool didHit = TankPhysics.Raycast(p.position, dir, spec.range, groundMask, transform, out RaycastHit hit);
-            if (didHit && builtInEffects)
-            {
-                float s = Mathf.Max(0f, spec.impactScale);
-                Emit(impactDust, hit.point, Mathf.RoundToInt(2 * s));
-                Emit(impactSparks, hit.point, Mathf.RoundToInt(3 * s));
-            }
+            bool didHit = TankPhysics.Raycast(p.position, dir, spec.range, groundMask, transform, out RaycastHit hit);   // the straight line (a forecast)
             RoundFired?.Invoke(this, new RoundShot { point = p, direction = dir, spec = spec, tracer = isTracer, hit = didHit, hitInfo = hit });
         }
 

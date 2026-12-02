@@ -31,15 +31,24 @@ namespace TankRig
     {
         [Tooltip("発射レート（発/分）")] public float roundsPerMinute = 750f;
         [Tooltip("弾の広がり（度。照準線からのずれの最大）")] public float spread = 0.5f;
-        [Tooltip("射程（m）")] public float range = 1200f;
-        [Tooltip("曳光弾の頻度（何発に 1 発か。1 = 全弾）")] public int tracerEvery = 1;
-        [Tooltip("曳光弾の速さ（m/s）")] public float tracerSpeed = 300f;
+        [Tooltip("射程（m）: 弾はここまで飛んで消える")] public float range = 1200f;
+        [Tooltip("撃つ弾（初速・空気抵抗・曳光弾の割合と色・跳弾）。組み立てウィンドウで弾のモデルを選べる")] public RoundSpec round = RoundSpec.Preset(RoundModel.Nato762x51);
+        [HideInInspector] public int tracerEvery = 1;        // before v0.10: now round.tracerEvery
+        [HideInInspector] public float tracerSpeed = 300f;   // before v0.10: the rounds now fly at round.muzzleVelocity
         [Tooltip("弾薬ベルト 1 本の弾数（0 = 無限）")] public int beltSize = 0;
         [Tooltip("ベルト交換の時間（秒）")] public float beltReload = 5f;
         [Tooltip("着弾の土煙・火花の量（1 = 標準）")] public float impactScale = 1f;
         [Tooltip("口径（mm）。リアルな発砲エフェクト（TankFx）の大きさがこれで決まる")] public float caliberMm = 7.62f;
 
-        public MachineGunSpec Clone() => (MachineGunSpec)MemberwiseClone();
+        public MachineGunSpec Clone()
+        {
+            var c = (MachineGunSpec)MemberwiseClone();
+            c.round = round != null ? round.Clone() : null;
+            return c;
+        }
+
+        /// <summary>The round, made from the calibre for guns set up before round models existed.</summary>
+        public RoundSpec Round => round != null && round.muzzleVelocity > 0f ? round : round = RoundSpec.Preset(RoundSpec.ModelFor(caliberMm));
     }
 
     /// <summary>Rate of fire and belt of one machine gun (runtime only).</summary>
@@ -86,8 +95,9 @@ namespace TankRig
             return n;
         }
 
-        /// <summary>True for the rounds that show a tracer (every N-th).</summary>
-        public bool NextIsTracer(MachineGunSpec s) => s.tracerEvery <= 1 || shots++ % s.tracerEvery == 0;
+        /// <summary>True for the rounds that show a tracer (the round's tracer ratio along the belt).</summary>
+        public bool NextIsTracer(MachineGunSpec s) => s.Round.IsTracer(shots++);
+        public bool NextIsTracer(RoundSpec r) => r != null && r.IsTracer(shots++);
     }
 
     /// <summary>One machine gun: a point (its blue arrow is the firing direction), its spec and its effects.</summary>
@@ -155,6 +165,7 @@ namespace TankRig
         [Tooltip("火力（主砲の 1 = 標準に対して）。反動・砲身の後退・発砲炎の大きさに比例")] [Range(0.05f, 4f)] public float power = 0.35f;
         public float range = 1500f;
         [Tooltip("口径（mm）。リアルな発砲エフェクト（TankFx）の大きさがこれで決まる")] public float caliberMm = 30f;
+        [Tooltip("砲のときに撃つ弾（初速・空気抵抗・曳光・跳弾）")] public RoundSpec round = RoundSpec.Preset(RoundModel.Cannon30x173);
 
         [Header("機銃")]
         public MachineGunSpec machineGun = new MachineGunSpec();
@@ -296,6 +307,7 @@ namespace TankRig
         {
             var c = (TankSecondaryTurret)MemberwiseClone();
             c.machineGun = machineGun != null ? machineGun.Clone() : new MachineGunSpec();
+            c.round = round != null ? round.Clone() : RoundSpec.Preset(RoundModel.Cannon30x173);
             c.feed = null;
             return c;
         }
