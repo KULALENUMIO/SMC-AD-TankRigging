@@ -12,7 +12,7 @@ SMC-AD で取り込んだ戦車モデルに、同梱の履帯（転輪一式 + �
 
 - 動作環境: Unity 6.3（6000.3 以降）、**HDRP 17.3 以降**（0.8.0 から HDRP 専用。URP 版の配布は終了）、Input System（パッケージの依存として自動で入ります）
 - 導入（どちらか）
-  - リリースから: [Releases](https://github.com/KULALENUMIO/SMC-AD-TankRigging/releases) の `com.smcad.tankrig-<版>.tgz` を Package Manager > + > **Add package from tarball…** で（tgz は消さずに置いておく）。git URL での導入は、大きなファイル（Git LFS、約 270 MB）を毎回ダウンロードするので案内していません
+  - リリースから: [Releases](https://github.com/KULALENUMIO/SMC-AD-TankRigging/releases) の `com.smcad.tankrig-<版>.tgz` を Package Manager > + > **Add package from tarball…** で（tgz は入れたあとも消さずに残しておく）。爆風の大きなデータ（約 270 MB）も、tgz なら圧縮されて約 60 MB で済みます
   - ローカルから: Package Manager > + > **Add package from disk…** > このフォルダの `package.json`
 - ライセンス: MIT（[LICENSE.md](LICENSE.md)）
 - 転輪・履帯のモデル（FBX）はパッケージに同梱されていて（`Tracks~`）、組み立てを始めると `Assets/TankRig/Tracks` に自動でコピーされます。

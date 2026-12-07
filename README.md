@@ -57,10 +57,10 @@ Scrap Mechanic のブループリント
 ## 入れ方
 
 1. [Releases](https://github.com/KULALENUMIO/SMC-AD-TankRigging/releases) から、最新版の `com.smcad.tankrig-<版>.tgz` をダウンロードします
-2. Unity の Package Manager > + > **Add package from tarball…** で、その tgz を選びます（tgz は入れたあとも消さずに置いておいてください。Unity はこのファイルを参照し続けます）
+2. Unity の Package Manager > + > **Add package from tarball…** で、その tgz を選びます（Unity はこのファイルを読み込み続けるので、入れたあとも消さずに残しておいてください）
 
 - 前の版から更新するときも、新しい tgz を同じように入れます
-- git URL（`…SMC-AD-TankRigging.git?path=…`）で入れる方法は案内しません。パッケージに大きなファイル（爆風のフリップブック、約 270 MB）が Git LFS で入っていて、git で入れると毎回これを丸ごとダウンロードするためです（リポジトリの転送量の上限にすぐ届きます）。tgz なら約 60 MB です
+- パッケージには主砲の爆風の大きなデータ（約 270 MB）が含まれています。tgz では圧縮されて約 60 MB になり、Git LFS などの準備も要らないので、tgz で入れるのがいちばん手軽です
 
 その後 `Tools > SMC-AD > 戦車（Tank Rigging） > 戦車組み立てウィンドウ` を開きます（使い方はパッケージの README）。
 
