@@ -78,7 +78,8 @@ namespace TankRig.FX
         {
             var root = tank ? tank : transform;
             var all = root.GetComponentsInChildren<Transform>(true);
-            if (tracks == null || tracks.Length == 0)
+            // none set, or one was replaced (the builder places new tracks): find them again
+            if (tracks == null || tracks.Length == 0 || System.Array.Exists(tracks, t => !t))
             {
                 var l = System.Array.Find(all, t => t.name == "Track_L");
                 var r = System.Array.Find(all, t => t.name == "Track_R");

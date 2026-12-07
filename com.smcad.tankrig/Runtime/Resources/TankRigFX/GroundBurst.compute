@@ -7,7 +7,17 @@
 // Sources follow the stages of a surface burst (see VFX_Research/BURST_SIM.md): the products expanding as the
 // fireball, the crater's ejecta thrown up an inverted cone, the blast wave lifting a skirt of dust off the ground,
 // clods (Splat: particles from the CPU) drawing streaks of soil. Light / Preview: a lit look for checking the sim.
+// Live use (BurstVolume, drawn by BlastRaymarch like the muzzle blast): the burst can sit above the ground and off the
+// grid's axis (_BurstPos: a vehicle's magazine, the grid shifted downwind), plumes keep feeding smoke afterwards (a wreck burning on), R carries each parcel's rest position
+// (the raymarcher's sub-cell billows ride on it), RayLight / FireDown / FireBlur make the raymarcher's light fields.
+//   R: xyz rest position (m, relaxing slowly towards where the gas is now), w lump seed
 #pragma kernel Clear
+#pragma kernel RestInit
+#pragma kernel RayLight
+#pragma kernel FireDown
+#pragma kernel FireBlur
+#pragma kernel PRestrict
+#pragma kernel PProlong
 #pragma kernel CurlK
 #pragma kernel Forces
 #pragma kernel Sources
@@ -19,6 +29,7 @@
 #pragma kernel AdvectMC
 #pragma kernel Light
 #pragma kernel Preview
+#pragma kernel ExitSum
 
 #include "MBNoise.hlsl"
 
@@ -28,7 +39,7 @@ float3 _Min;         // grid min corner (m, burst on the ground at the origin)
 float _Dt, _Time;
 SamplerState sampler_linear_clamp;
 
-RWTexture3D<float4> _VRW, _SRW, _DRW;
+RWTexture3D<float4> _VRW, _SRW, _DRW, _RRW;
 RWTexture3D<float4> _VOut, _SOut, _DOut, _CurlOut;
 RWTexture3D<float> _ExpRW, _DivOut, _POut, _LightOut;
 Texture3D<float4> _V, _S, _D, _Curl, _QIn, _QHat, _QRev, _QOld;
@@ -45,6 +56,15 @@ void Clear(uint3 id : SV_DispatchThreadID)
 {
     if (any(id >= (uint3)_Res)) return;
     _VOut[id] = 0; _SOut[id] = 0; _DOut[id] = 0; _ExpRW[id] = 0; _POut[id] = 0;
+}
+
+// rest positions: every cell starts where it is, each lump of air with its own seed
+[numthreads(8, 8, 8)]
+void RestInit(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint3)_Res)) return;
+    float3 p = Pos(id);
+    _QOut[id] = float4(p, MBNoise(p * 0.21 + 3.7));
 }
 
 // ------------------------------------------------------------------ vorticity
@@ -66,6 +86,9 @@ float _Buoy;         // m/s^2 per unit temperature
 float _DustWeight;   // m/s^2 per unit dust density (laden air sinks)
 float _Vort, _Turb, _TurbSize, _Drag;
 float3 _Wind;
+float _HeatStuff;    // > 0: hot gas carries swirls too (a fire's flames have no smoke of their own)
+float _AirDrag;      // 1/s: clear air is carried along with the wind this fast (the gas itself only by _Drag)
+float _WindAlpha;    // > 0: the wind slows towards the ground (power law, _Wind at 10 m)
 float CurlMag(int3 c) { c = clamp(c, 0, _Res - 1); return _Curl[c].w; }
 [numthreads(8, 8, 8)]
 void Forces(uint3 id : SV_DispatchThreadID)
@@ -75,7 +98,7 @@ void Forces(uint3 id : SV_DispatchThreadID)
     float3 v = _VRW[id].xyz;
     float4 s = _S[id], d = _D[id];
     float load = d.x + 2.0 * d.y;
-    float stuff = saturate(s.x + d.x + d.y);
+    float stuff = saturate(s.x + d.x + d.y + _HeatStuff * max(s.y - 0.3, 0.0));
     // buoyancy: the hot products rise, air thick with soil falls back (the ejecta curtain collapses into the surge);
     // the heavy air never falls faster than gravity
     v.y += _Dt * (_Buoy * min(s.y, 4.0) - min(_DustWeight * load / (1.0 + 0.3 * load), 9.0));
@@ -86,8 +109,14 @@ void Forces(uint3 id : SV_DispatchThreadID)
     // turbulence: curl noise, strongest in the young cloud
     float3 p = Pos(id);
     v += _Dt * _Turb * stuff * MBCurlNoise(p / max(_TurbSize, 0.1) + float3(0, -_Time * 0.6, _Time * 0.3));   // (signed, divergence-free)
-    // the still air round it, and a little wind
-    v += (_Wind - v) * (1.0 - exp(-_Drag * _Dt));
+    // the air round it moves with the wind (slower near the ground): clear air is carried along (_AirDrag), the gas
+    // itself only dragged a little - a flame leans because the air flows round it, smoke is torn off downwind
+    float3 wh = _Wind * (_WindAlpha > 0.0 ? pow(clamp(p.y / 10.0, 0.05, 6.0), _WindAlpha) : 1.0);
+    // (a fire's grid: the wind takes the air sideways but hardly holds it down - the warm gas keeps its rise and the air
+    // round it can make way (through the pressure); else the smoke stalls at the flames' tips and slides out of the side)
+    float airK = _AirDrag * (1.0 - stuff);
+    v.xz += (wh.xz - v.xz) * (1.0 - exp(-(_Drag + airK) * _Dt));
+    v.y += (wh.y - v.y) * (1.0 - exp(-(_Drag + airK * (1.0 - _HeatStuff * max(0.85, saturate(s.y / 0.5)))) * _Dt));
     if (id.y == 0) v.y = max(v.y, 0.0);
     // (no runaway: nothing in a burst moves faster than this once the products are out)
     float sp = length(v);
@@ -97,37 +126,92 @@ void Forces(uint3 id : SV_DispatchThreadID)
 }
 
 // ------------------------------------------------------------------ sources (the burst's stages)
-float _ExpRate, _ExpRadius;                     // expansion (1/s) inside the products' pocket (radius m), 0 when over
-float _ProdRate, _ProdTemp, _Soot;              // products added (1/s), their temperature, soot fraction
+float _ProdTemp, _Soot;                         // the products' temperature, soot fraction
+// charges: the products' pockets (one for a shell; a magazine cooking off: several, one after another). Each expands
+// (rate 1/s inside its pocket), adds products, and may push its gas one way (jet, m/s^2: out through an opening)
+struct Charge { float3 pos; float radius; float expRate; float prodRate; float2 pad; float3 jet; float pad2; };
+StructuredBuffer<Charge> _Charges;
+int _ChargeCount;
+float _WarmStart;                              // 1: the pressure solve starts from the last step's
+float _SootMass;                                // 1: S.w holds the soot as an amount (share x products), advected like them; 0: the share itself
+float SootShare(float4 s) { return _SootMass > 0.5 ? (s.x > 1e-6 ? saturate(s.w / s.x) : 0.0) : s.w; }
+float _Sponge, _SpongeShape;                  // (shape: the removal rate grows with depth into the band ^shape; 0 = 2)
+float SpongeK(float sw) { return sw > 0.0 ? pow(sw, _SpongeShape > 0.0 ? _SpongeShape : 2.0) : 0.0; }                                  // > 0: gas thins out within this many metres of the sides and top (live: no piling up)
 float4 _Ejecta;                                 // x on (rate 1/s), y crater radius (m), z speed at the axis (m/s), w speed at the rim
 float4 _Ejecta2;                                // x cone angle at the axis (rad), y at the rim, z fine share, w layer height (m)
 float4 _Surge;                                  // x shock radius (m), y ring width (m), z dust rate (1/s), w outward speed (m/s)
 float4 _Surge2;                                 // x lift speed (m/s), y last radius (m), z layer height (m), w -
-float _Cool, _CoolHot;                          // temperature decay (1/s): slow, and fast while glowing (radiation)
+float _Cool, _CoolHot, _CoolHotFrom;            // temperature decay (1/s): slow, and fast while glowing (radiation) above _CoolHotFrom
 float _CoarseSink;                              // coarse soil lying on the ground goes into it (1/s)
+float3 _BurstPos;                               // the charge (grid m): (0, 0, 0) a shell on the ground at the grid's axis
+float _RestRelax;                               // rest positions drift towards the present ones (1/s): long-lived smoke keeps billowing
+// plumes: smoke fed on after the burst (a wreck burning on), or a fire's flames on its own grid; each a ball of source
+// blowing along dir; flicker > 0: it comes and goes in pockets that ride out with the gas (a flame's tongues)
+// fuel (s.z, seconds of burning): burns at 1 per second; while it burns the gas is held at _BurnTemp (cooler as it runs
+// out: orange tips) and gives off smoke (_BurnSmoke per second burnt) - the flames end where the fuel does
+struct Plume { float3 pos; float radius; float rate; float temp; float soot; float speed; float3 dir; float flicker; float fuel; float3 pad; };
+float _BurnTemp, _BurnSmoke;
+StructuredBuffer<Plume> _Plumes;
+int _PlumeCount;
 [numthreads(8, 8, 8)]
 void Sources(uint3 id : SV_DispatchThreadID)
 {
     if (any(id >= (uint3)_Res)) return;
     float3 p = Pos(id);
-    float r = length(p), rh = length(p.xz);
+    float2 ph = p.xz - _BurstPos.xz;   // over the ground, from under the charge
+    float rh = length(ph);
     float4 v = _VRW[id], s = _SRW[id], d = _DRW[id];
+    float4 rr = _RRW[id];
     float e = 0.0;
+    s.w = SootShare(s);   // (the share while the sources mix; back to an amount at the end)
     // 1 the products: expanding from the charge's pocket (the fireball), hot, black with soot
-    if (_ExpRate > 0.0 && r < _ExpRadius)
+    for (int ci = 0; ci < _ChargeCount; ci++)
     {
-        float w = smoothstep(_ExpRadius, _ExpRadius * 0.6, r);
-        e = _ExpRate * w;
-        s.x += _ProdRate * w * _Dt;
+        Charge ch = _Charges[ci];
+        float r = length(p - ch.pos);
+        if (ch.expRate <= 0.0 || r >= ch.radius) continue;
+        float w = smoothstep(ch.radius, ch.radius * 0.6, r);
+        e += ch.expRate * w;
+        s.x += ch.prodRate * w * _Dt;
         s.y = max(s.y, _ProdTemp * w);
         s.w = lerp(s.w, _Soot, w);
+        v.xyz += ch.jet * w * _Dt;
+        rr = float4(p, frac(MBNoise(p * 0.37 + 11.0) + 0.29 * ci));
     }
+    // plumes: smoke (and the heat that lifts it) fed in, blowing up at the plume's speed; the soot mixes by mass
+    for (int k = 0; k < _PlumeCount; k++)
+    {
+        Plume pl = _Plumes[k];
+        float3 q = p - pl.pos;
+        float w = saturate(1.0 - length(q) / max(pl.radius, _H));
+        if (w <= 0.0) continue;
+        if (pl.flicker > 0.0)
+        {
+            // burning pockets: two octaves of noise moving out with the gas (and slowly changing), the source on only
+            // where it is high - lumps of flame leave the bed one after another instead of an even sheet
+            float sc = 2.4 / max(pl.radius, 0.2);
+            float3 np = (q - pl.dir * (pl.speed * 0.55 * _Time)) * sc + float3(0.0, 0.0, 0.8 * _Time) + 17.3 * k;
+            float n = 0.65 * MBNoise(np) + 0.35 * MBNoise(np * 2.13 + 5.1);
+            w *= lerp(1.0, saturate((n - 0.38) * 3.2), pl.flicker);
+            if (w <= 0.0) continue;
+        }
+        float add = pl.rate * w * _Dt;
+        s.w = (s.w * s.x + pl.soot * add) / max(s.x + add, 1e-6);
+        s.x += add;
+        s.y = max(s.y, pl.temp * w);
+        s.z = max(s.z, pl.fuel * w);
+        // (a flame's source sets its gas going: else the gas passing through never gets up to speed)
+        v.xyz += pl.dir * ((pl.speed - dot(v.xyz, pl.dir)) * (pl.fuel > 0.0 ? saturate(w * 0.8) : saturate(w * _Dt * 6.0)));
+        // fresh gas: rest position behind the source by how far it has gone (the billows keep moving out the column)
+        rr = lerp(rr, float4(q + pl.pos - pl.dir * (pl.speed * _Time), frac(rr.w + 0.37 * k)), saturate(w * _Dt * 4.0));
+    }
+    rr.xyz = lerp(rr.xyz, p, 1.0 - exp(-_RestRelax * _Dt));
     // 2 the crater's ejecta: soil thrown up an inverted cone, steep near the axis and fast, flatter and slower at the rim
     if (_Ejecta.x > 0.0 && rh < _Ejecta.y && p.y < _Ejecta2.w)
     {
         float q = rh / _Ejecta.y;
         float ang = lerp(_Ejecta2.x, _Ejecta2.y, q);
-        float2 dirH = rh > 1e-4 ? p.xz / rh : float2(0, 0);
+        float2 dirH = rh > 1e-4 ? ph / rh : float2(0, 0);
         float3 dir = float3(dirH.x * sin(ang), cos(ang), dirH.y * sin(ang));
         float sp = lerp(_Ejecta.z, _Ejecta.w, q) * (0.75 + 0.5 * MBNoise(p * 2.3 + _Time * 40.0));   // lumpy: the soil is not even
         float w = smoothstep(1.0, 0.7, q) * smoothstep(_Ejecta2.w, 0.0, p.y);
@@ -142,19 +226,37 @@ void Sources(uint3 id : SV_DispatchThreadID)
         if (band > 0.0)
         {
             float w = band * smoothstep(_Surge2.z, 0.0, p.y) * (0.7 + 0.6 * MBNoise(float3(p.xz * 0.7, 3.1)));
-            float2 dirH = rh > 1e-4 ? p.xz / rh : float2(0, 0);
+            float2 dirH = rh > 1e-4 ? ph / rh : float2(0, 0);
             float fall = saturate(1.0 - _Surge.x / _Surge2.y);
             d.x += _Surge.z * w * fall * _Dt;
             v.xyz = lerp(v.xyz, float3(dirH.x * _Surge.w, _Surge2.x, dirH.y * _Surge.w) * fall, saturate(w * 0.5));
         }
     }
+    // live: thin the gas out near the grid's sides and top, so it leaves instead of piling up against them
+    if (_Sponge > 0.0)
+    {
+        float3 dlo = p - _Min, dhi = _Min + float3(_Res) * _H - p;
+        float edge = min(min(dlo.x, dlo.z), min(min(dhi.x, dhi.z), dhi.y));
+        float sw = saturate(1.0 - edge / _Sponge);
+        float k = exp(-_Dt * 6.0 * SpongeK(sw));
+        s.x *= k; d.xy *= k;
+    }
+    // burning fuel keeps the gas hot and makes smoke
+    if (s.z > 0.0)
+    {
+        float burn = min(s.z, _Dt);
+        s.z -= burn;
+        s.y = max(s.y, _BurnTemp * saturate(0.35 + s.z / 0.3));
+        s.x += _BurnSmoke * burn;
+    }
     // cooling: fast while glowing (radiation), then slowly
-    s.y *= exp(-_Dt * (_Cool + _CoolHot * saturate(s.y - 0.8)));
+    s.y *= exp(-_Dt * (_Cool + _CoolHot * saturate(s.y - _CoolHotFrom)));
     // coarse soil that came down onto the ground stays there
     if (id.y < 2) d.y *= exp(-_Dt * _CoarseSink);
-    s = any(isnan(s)) ? 0 : min(s, float4(30, 8, 1, 1));
+    if (_SootMass > 0.5) s.w *= max(s.x, 0.0);
+    s = any(isnan(s)) ? 0 : min(s, float4(30, 8, 8, _SootMass > 0.5 ? 30 : 1));
     d = any(isnan(d)) ? 0 : min(max(d, 0), 40);
-    _VRW[id] = v; _SRW[id] = s; _DRW[id] = d;
+    _VRW[id] = v; _SRW[id] = s; _DRW[id] = d; _RRW[id] = rr;
     _ExpRW[id] = e;
 }
 
@@ -207,7 +309,7 @@ void Divergence(uint3 id : SV_DispatchThreadID)
     float vzp = VAt(c + int3(0, 0, 1)).z, vzm = VAt(c - int3(0, 0, 1)).z;
     float div = (vxp - vxm + vyp - vym + vzp - vzm) / (2 * _H);
     _DivOut[id] = div - _Exp[id];
-    _POut[id] = 0;
+    if (_WarmStart < 0.5) _POut[id] = 0;   // live: start from the last step's pressure (few iterations converge over frames)
 }
 Texture3D<float> _DivIn;
 [numthreads(8, 8, 8)]
@@ -219,6 +321,32 @@ void Jacobi(uint3 id : SV_DispatchThreadID)
     float sum = PAt(c + int3(1, 0, 0), pc) + PAt(c - int3(1, 0, 0), pc) + PAt(c + int3(0, 1, 0), pc) + PAt(c - int3(0, 1, 0), pc)
               + PAt(c + int3(0, 0, 1), pc) + PAt(c - int3(0, 0, 1), pc);
     _POut[id] = (sum - _DivIn[c] * _H * _H) / 6.0;
+}
+// pressure cascade (live): the divergence averaged onto a coarser grid (solved there first: Jacobi alone cannot reach
+// the large scales of a rising column on a tall grid, and what it leaves only ever spreads the gas), and a coarse
+// solution carried up to a finer grid as its starting guess
+int3 _FineRes;
+int _Fac;
+Texture3D<float> _PCoarse;
+[numthreads(4, 4, 4)]
+void PRestrict(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint3)_Res)) return;
+    int3 b = int3(id) * _Fac;
+    float sum = 0; float n = 0;
+    for (int z = 0; z < _Fac; z++) for (int y = 0; y < _Fac; y++) for (int x = 0; x < _Fac; x++)
+    {
+        int3 c = b + int3(x, y, z);
+        if (any(c >= _FineRes)) continue;
+        sum += _DivIn[c]; n += 1;
+    }
+    _DivOut[id] = n > 0 ? sum / n : 0;
+}
+[numthreads(8, 8, 8)]
+void PProlong(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= (uint3)_Res)) return;
+    _POut[id] = _PCoarse.SampleLevel(sampler_linear_clamp, (float3(id) + 0.5) / float3(_Res), 0);
 }
 [numthreads(8, 8, 8)]
 void Project(uint3 id : SV_DispatchThreadID)
@@ -235,6 +363,8 @@ void Project(uint3 id : SV_DispatchThreadID)
 }
 
 // ------------------------------------------------------------------ advection (semi-Lagrangian, MacCormack corrected)
+float _McRevert;     // 1: out-of-bounds corrections fall back to the plain value (conserves the gas; softer)
+float _GroundSeal;   // 1: nothing comes up out of the ground (else the floor row copies itself upward: an endless source)
 float3 _Settle;      // extra fall speed of the advected field's channels: x for .x, y for .y (dust settling), z unused
 float4 QSample(Texture3D<float4> q, float3 p) { return q.SampleLevel(sampler_linear_clamp, Uvw(p), 0); }
 float3 Vel(float3 p) { return _V.SampleLevel(sampler_linear_clamp, Uvw(p), 0).xyz; }
@@ -256,6 +386,7 @@ void AdvectSL(uint3 id : SV_DispatchThreadID)
     // air coming in from outside the box is clean and still (else the edge's dust is copied in again and again)
     float3 ub = Uvw(back);
     if (ub.x < 0 || ub.x > 1 || ub.z < 0 || ub.z > 1 || ub.y > 1) q = 0;
+    else if (_GroundSeal > 0.5 && _Dt > 0.0) q *= saturate((back.y - _Min.y) / (0.5 * _H));
     _QOut[id] = q;
 }
 [numthreads(8, 8, 8)]
@@ -276,7 +407,11 @@ void AdvectMC(uint3 id : SV_DispatchThreadID)
         float4 n = _QOld[c];
         lo = min(lo, n); hi = max(hi, n);
     }
-    q = clamp(q, lo, hi);
+    // outside the local bounds: clamped (sharp; the gas slowly swells over tens of seconds - fine for a burst of a few
+    // seconds) or (_McRevert) the plain semi-Lagrangian value (Selle et al.: conserves it, but soft)
+    if (_McRevert > 0.5) q = any(q < lo) || any(q > hi) ? hat : q;
+    else q = clamp(q, lo, hi);
+    if (_GroundSeal > 0.5 && back.y < _Min.y + 0.5 * _H) q = hat;   // (from under the floor: the sealed first guess)
     float3 ub = Uvw(back);
     if (ub.x < 0 || ub.x > 1 || ub.z < 0 || ub.z > 1 || ub.y > 1) q = 0;
     _QOut[id] = q;
@@ -331,7 +466,7 @@ void Preview(uint3 id : SV_DispatchThreadID)
         float heat = saturate((s.y - 0.7) / 3.0);
         float emis = _FlameRad * pow(heat, 2.0);
         if (sig <= 1e-5 && emis <= 0) continue;
-        float3 alb = (sp * lerp(0.35, 0.05, s.w) + sf * _DustCol.rgb + sc * _SoilCol.rgb) / max(sig, 1e-5);
+        float3 alb = (sp * lerp(0.35, 0.05, SootShare(s)) + sf * _DustCol.rgb + sc * _SoilCol.rgb) / max(sig, 1e-5);
         float tl = _LightIn.SampleLevel(sampler_linear_clamp, u, 0);
         float3 lit = alb * (_SunLux.rgb * tl * phase * 4.0 + _Amb.rgb * (0.35 + 0.65 * tl));
         float3 glow = emis * float3(1.0, 0.55, 0.2) * heat + emis * float3(0.3, 0.3, 0.25) * heat * heat;
@@ -341,4 +476,129 @@ void Preview(uint3 id : SV_DispatchThreadID)
         if (T < 0.003) break;
     }
     _ViewOut[id.xy] = float4(L, 1.0 - T);
+}
+
+// ------------------------------------------------------------------ live: light fields for BlastRaymarch
+// RayLight (on a coarser grid, _LRes): sun transmittance (x) and sky visibility (y) through the products and the dust,
+// with the raymarcher's extinction (_RSigma: x products, y gamma, z dust)
+uint3 _LRes;
+float4 _RSigma;
+RWTexture3D<float2> _RLOut;
+float Ext(float3 u)
+{
+    float4 s = _S.SampleLevel(sampler_linear_clamp, u, 0), d = _D.SampleLevel(sampler_linear_clamp, u, 0);
+    return _RSigma.x * pow(max(s.x, 0.0), _RSigma.y) + _RSigma.z * (d.x + 2.0 * d.y);
+}
+[numthreads(4, 4, 4)]
+void RayLight(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= _LRes)) return;
+    float3 size = float3(_Res) * _H;
+    float3 p = _Min + (float3(id) + 0.5) / float3(_LRes) * size;
+    float st = 1.5 * _H;
+    float tau = 0.0;
+    [loop] for (int i = 1; i <= 80; i++)
+    {
+        float3 u = Uvw(p + _SunDir * (i * st));
+        if (any(u < 0) || any(u > 1)) break;
+        tau += Ext(u) * st;
+        if (tau > 12.0) break;
+    }
+    float tauUp = 0.0;
+    float st2 = 3.0 * _H;
+    [loop] for (int j = 1; j <= 16; j++)
+    {
+        float3 u = Uvw(p + float3(0.35, 1.0, 0.0) * (j * st2));
+        if (any(u < 0) || any(u > 1)) break;
+        tauUp += Ext(u) * st2;
+    }
+    _RLOut[id] = float2(exp(-tau), exp(-0.5 * tauUp));
+}
+
+// fire light (as MuzzleBlast.compute): the glowing gas gathered on a 4x coarser grid and blurred; the raymarcher adds it
+// as light scattered by the smoke round the fire
+uint3 _FLRes;
+int _FLScale, _BlurR;
+int3 _BlurAxis;
+float _HeatRange, _BlurSigma, _EmitPow;      // (_FlameRad: the preview's, above)
+RWTexture3D<float4> _FLOut;
+Texture3D<float4> _FLIn;
+float3 BlackbodyC(float h)
+{
+    const float3 c0 = float3(1.0, 0.08, 0.0), c1 = float3(1.0, 0.26, 0.0), c2 = float3(1.0, 0.48, 0.03);
+    const float3 c3 = float3(1.0, 0.70, 0.10), c4 = float3(1.0, 0.88, 0.42);
+    h = saturate(h) * 4.0;
+    if (h < 1.0) return lerp(c0, c1, h);
+    if (h < 2.0) return lerp(c1, c2, h - 1.0);
+    if (h < 3.0) return lerp(c2, c3, h - 2.0);
+    return lerp(c3, c4, h - 3.0);
+}
+[numthreads(4, 4, 4)]
+void FireDown(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= _FLRes)) return;
+    int3 base = int3(id) * _FLScale;
+    int3 hi = int3(_Res) - 1;
+    float3 sum = 0;
+    for (int z = 0; z < _FLScale; z++)
+        for (int y = 0; y < _FLScale; y++)
+            for (int x = 0; x < _FLScale; x++)
+            {
+                float t = _S[min(base + int3(x, y, z), hi)].y;
+                float h = saturate((t - 0.7) / _HeatRange);
+                sum += BlackbodyC(h) * pow(h, _EmitPow);
+            }
+    _FLOut[id] = float4(sum / (float)(_FLScale * _FLScale * _FLScale) * _FlameRad, 0);
+}
+[numthreads(4, 4, 4)]
+void FireBlur(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id >= _FLRes)) return;
+    float3 acc = 0;
+    float wsum = 0;
+    for (int i = -_BlurR; i <= _BlurR; i++)
+    {
+        float w = exp(-(i * i) / (2.0 * _BlurSigma * _BlurSigma));
+        int3 c = int3(id) + _BlurAxis * i;
+        wsum += w;
+        if (any(c < 0) || any(c >= int3(_FLRes))) continue;
+        acc += _FLIn[c].rgb * w;
+    }
+    _FLOut[id] = float4(acc / wsum, 0);
+}
+
+// ------------------------------------------------------------------ live: where the gas leaves (FireVolume hands its smoke on)
+// The sponge takes the gas out near the grid's sides and top (Sources); per 8x8x8 brick: how fast it does (smoke per
+// second, m^3 at density 1) and where, how fast that gas is moving and how sooty it is - the fire's smoke column
+// (particles) goes on from there, so the volume's smoke and the column are one stream.
+RWStructuredBuffer<float4> _ExitOut;
+groupshared float4 gExA[512];
+groupshared float4 gExB[512];
+[numthreads(8, 8, 8)]
+void ExitSum(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    float4 a = 0, b = 0;
+    if (all(id < (uint3)_Res) && _Sponge > 0.0)
+    {
+        float3 p = Pos(id);
+        float3 dlo = p - _Min, dhi = _Min + float3(_Res) * _H - p;
+        float edge = min(min(dlo.x, dlo.z), min(min(dhi.x, dhi.z), dhi.y));
+        float sw = saturate(1.0 - edge / _Sponge);
+        float4 s = _S[id];
+        float w = 6.0 * SpongeK(sw) * max(s.x, 0.0) * _H * _H * _H;
+        if (w > 0.0) { float3 v = _V[id].xyz; a = float4(w, w * p); b = float4(w * v, w * SootShare(s)); }
+    }
+    gExA[gi] = a; gExB[gi] = b;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint st = 256; st > 0; st >>= 1)
+    {
+        if (gi < st) { gExA[gi] += gExA[gi + st]; gExB[gi] += gExB[gi + st]; }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi == 0)
+    {
+        uint3 ng = ((uint3)_Res + 7) / 8;
+        uint o = (gid.x + ng.x * (gid.y + ng.y * gid.z)) * 2;
+        _ExitOut[o] = gExA[0]; _ExitOut[o + 1] = gExB[0];
+    }
 }

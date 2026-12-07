@@ -2,8 +2,15 @@
 // the round itself (VFX_Research/IMPACT_FX_DESIGN.md):
 //   kinetic size L = (0.3 x kinetic energy / 1 MJ)^(1/3)  - how hard it digs in (7.62 mm 0.1, APFSDS 1.2)
 //   explosion size X = (explosive kg)^(1/3)              - the blast (30 mm HE 0.3, HEAT-FS 1.0, HE 1.4)
-// and by what it hit: soil (the ground's colour and stones), something hard (sparks, grey dust), metal (a tank: sparks,
-// a flash for a heavy hit).
+// and by what it hit: soil (the ground's colour and stones), something hard (sparks, grey dust), metal (a tank), and
+// on metal by the outcome (ImpactOutcome: ricochet / stopped / penetrated; the game may say, else by the face struck - ArmourRule):
+//   metal     a 1-2 frame white flash and a short light (a fast round), the vehicle's dust and paint knocked off in a
+//             pale cloud (the most visible thing at range), two kinds of sparks - steel sparks (gold to orange, short, some
+//             bursting into little stars as their carbon burns) and burning fragments of the round (white, 0.5-2 s,
+//             twinkling; many more for depleted uranium: burningFragments) - splashed along the surface toward the
+//             reflection, or for a penetration mostly on along the shot line (into the vehicle) with some blown back out;
+//             a ricochet: the round itself glowing as it flies off; HEAT: an orange-white flash, a dark soot puff that
+//             grows to the size of a turret in half a second and drifts, fragments sparking out all round
 //   soil      dust thrown up the ground's colour (steep: up; grazing: long and low ahead of the round), clods streaking
 //             out and falling back (a little puff where the big ones land), grains, stones of the ground's material,
 //             a mark of torn-up soil (a furrow when grazing)
@@ -23,6 +30,10 @@ namespace TankRig.FX
     /// <summary>What a round hit.</summary>
     public enum ImpactSurface { Soil, Hard, Metal }
 
+    /// <summary>What a round did to armour. Auto: worked out by ImpactFX.ArmourRule (the face struck and the angle;
+    /// a game with its own armour model says, through ImpactFX.OutcomeOf).</summary>
+    public enum ImpactOutcome { Auto, Ricochet, Stopped, Penetrated }
+
     [AddComponentMenu("")]
     [DefaultExecutionOrder(60)]   // after TankBallistics (50): this frame's impacts are drawn this frame
     public class ImpactFX : MonoBehaviour, IFlashParticles
@@ -39,9 +50,27 @@ namespace TankRig.FX
         [Tooltip("爆発の破片を飛ばし、地面に当たった所に小さな土の跳ね・火花を出す")] public bool fragments = true;
         [Tooltip("着弾の跡（掘り返した土・焦げ）を地面に残す（HDRP デカール）")] public bool marks = true;
         [Tooltip("爆発の光（点光源の数）")] [Range(0, 8)] public int lights = 4;
+        [Header("装甲への命中")]
+        [Tooltip("装甲に当たったとき叩き出す車体の埃・塗料の粉の量（遠くから一番よく見える）")] [Range(0f, 2f)] public float vehicleDustAmount = 1f;
+        [Tooltip("車体の埃の色（淡いベージュ）")] public Color vehicleDust = new Color(0.66f, 0.58f, 0.50f);
+        [Tooltip("鋼の火花の量")] [Range(0f, 3f)] public float sparkAmount = 1f;
+        [Tooltip("燃える破片（白く長く光る弾の破片）の量。1 = タングステン・鋼の弾、劣化ウラン弾は 2〜3")] [Range(0f, 4f)] public float burningFragments = 1f;
+        [Tooltip("映画・ゲーム寄りの誇張。0 = 実写どおり（1〜2 コマの白い閃光と短い火花）、1 = ゲーム並み（橙の火の塊、長い火花の筋、漂う火の粉、強い光）")] [Range(0f, 1f)] public float cinematic = 0.6f;
+        [Header("貫通の判定（ゲームが OutcomeOf で渡さないとき）")]
+        [Tooltip("度: 正面の範囲（車体・砲塔の前から左右この角度まで）。正面は貫通しない")] [Range(0f, 90f)] public float frontArc = 35f;
+        [Tooltip("度: 背面の範囲（後ろから左右この角度まで）。背面は必ず貫通する")] [Range(0f, 90f)] public float rearArc = 35f;
+        [Tooltip("度: 側面でこれより立った角度（90 = 真横から直角）なら貫通")] [Range(0f, 90f)] public float sidePenetrateAngle = 60f;
+        [Tooltip("度: これより浅い角度は跳ねる（正面・側面。炸薬の弾は跳ねずに表面で爆ぜる）")] [Range(0f, 60f)] public float ricochetBelow = 25f;
+        [Tooltip("これより小さい弾（大きさ L。12.7 mm 0.18、30 mm 0.4、APFSDS 1.2）は戦車を貫通しない")] public float minPenetratingL = 0.3f;
+        /// <summary>The game's penetration result for an impact (null: ImpactFX's own rule, see ArmourRule).</summary>
+        public static System.Func<RoundImpact, ImpactOutcome> OutcomeOf;
+        /// <summary>Debug: the outcome of the last impact on metal.</summary>
+        public ImpactOutcome LastOutcome { get; private set; }
         [Tooltip("石が地面に残る時間（秒）")] public float stoneLinger = 8f;
         [Tooltip("跡が残る時間（秒、最後の 2 割で薄れる）")] public float markLife = 90f;
+        [Tooltip("シーンの風（TankRigWind / WindZone / 既定のそよ風、突風あり）に毎フレーム従う。オフ = 下の wind のまま")] public bool sceneWind = true;
         public Vector3 wind = new Vector3(1.2f, 0f, 1.8f);
+        Vector3 W(Vector3 pos) => Application.isPlaying && sceneWind ? FxWind.At(pos) : wind;
         [Header("上限")]
         public int maxParticles = 4000;
         public int maxStones = 1500;
@@ -72,6 +101,7 @@ namespace TankRig.FX
             public Color albedo;
             public int slice; public float bake0, rate, opacity, fadeIn, fadeOut;   // baked cards (slice >= 0): the flipbook's clock and fades
             public float bakeEnd;            // baked cards: the shot time it stops at (and holds while it lingers)
+            public float burst;              // hot bits: the age (s) a steel spark bursts into a little star (0: never)
         }
         readonly List<Puff> puffs = new List<Puff>(1024);
 
@@ -104,10 +134,14 @@ namespace TankRig.FX
         System.Random rng = new System.Random(2718);
         float R() => (float)rng.NextDouble();
 
+        /// <summary>Starts the effects' random numbers over (the same shot then looks the same: for side-by-side comparisons).</summary>
+        public void Reseed(int seed) => rng = new System.Random(seed);
+
         /// <summary>Debug: impacts handled, explosions, fragment hits.</summary>
         public int Impacts { get; private set; }
         public int Explosions { get; private set; }
         public int FragmentHits { get; private set; }
+        public int GroundShocks { get; private set; }
 
         public Vector3 SunDir => FxScene.DirOf(sun ? sun : FxScene.Sun);
         public Color SunLux => FxScene.LuxOf(sun ? sun : FxScene.Sun);
@@ -163,7 +197,8 @@ namespace TankRig.FX
             else if (imp.round != null) { mass = imp.round.massGrams * 0.001f; explosive = imp.round.kind == ProjectileKind.HighExplosive ? mass * 0.1f : 0f; }
             else { mass = 0.01f; explosive = 0f; }
             bool shaped = imp.ammo != null && imp.ammo.kind == TankRig.Sights.ShellKind.HEATFS;
-            Hit(imp.point, imp.normal, imp.velocity, imp.angle, mass, imp.ricochet ? 0f : explosive, imp.collider, imp.ricochet, shaped);
+            var outcome = OutcomeOf != null ? OutcomeOf(imp) : ImpactOutcome.Auto;
+            Hit(imp.point, imp.normal, imp.velocity, imp.angle, mass, imp.ricochet ? 0f : explosive, imp.collider, imp.ricochet, shaped, outcome);
         }
 
         /// <summary>
@@ -171,9 +206,12 @@ namespace TankRig.FX
         /// <paramref name="explosiveKg"/> of explosive (0: none), hitting <paramref name="hit"/> at <paramref name="point"/>.
         /// angle: degrees between its path and the surface (0 grazing). ricochet: it flies on (a lighter mark).
         /// shaped: a shaped charge (HEAT-FS): a smaller, quicker burst thrown out all round instead of a standing column.
+        /// outcome: on armour, what the round did (Auto: the ricochet flag, else guessed - see ImpactOutcome).
         /// </summary>
-        public void Hit(Vector3 point, Vector3 normal, Vector3 velocity, float angle, float massKg, float explosiveKg, Collider hit, bool ricochet = false, bool shaped = false)
+        public void Hit(Vector3 point, Vector3 normal, Vector3 velocity, float angle, float massKg, float explosiveKg, Collider hit, bool ricochet = false, bool shaped = false,
+                        ImpactOutcome outcome = ImpactOutcome.Auto)
         {
+            if (outcome == ImpactOutcome.Ricochet) { ricochet = true; explosiveKg = 0f; }
             Vector3 n = normal.sqrMagnitude > 0.5f ? normal.normalized : Vector3.up;
             float speed = velocity.magnitude;
             Vector3 vdir = speed > 1e-3f ? velocity / speed : -n;
@@ -190,15 +228,145 @@ namespace TankRig.FX
             // a shaped charge goes off on contact (its nose fuze): the soil its own impact throws up settles with its quick burst
             float cap = shaped && X > 0f ? 2.4f : 0f;
             if (surface == ImpactSurface.Soil) Kinetic(point, n, along, vdir, L, graze, look, cap: cap);
+            else if (surface == ImpactSurface.Hard)
+            {
+                Sparks(point, n, vdir, L, 0.5f, ImpactOutcome.Stopped, 0f, hit);
+                Kinetic(point, n, along, vdir, L * 0.7f, graze, look, clods: false, cap: cap);
+                if (ricochet && X <= 0f) RicochetStreak(point, n, vdir, speed, L, hit);
+            }
             else
             {
-                Sparks(point, n, vdir, L, surface == ImpactSurface.Metal ? 1f : 0.5f);
-                if (surface == ImpactSurface.Hard) Kinetic(point, n, along, vdir, L * 0.7f, graze, look, clods: false, cap: cap);
-                else if (L > 0.5f && X <= 0f) { Core(point + n * 0.1f, 0.8f * L, 0.04f, 2.5e6f); Light(point + n * 0.5f, 6e6f * L * L, 0.06f); }   // a heavy round on armour
+                if (outcome == ImpactOutcome.Auto) outcome = ArmourRule(hit, vdir, angle, L, X, ricochet, shaped);
+                LastOutcome = outcome;
+                Armour(point, n, vdir, speed, L, X, outcome, hit);
             }
-            if (X > 0f) Explosion(point, n, X, surface, look, shaped);
+            if (X > 0f) Explosion(point, n, X, surface, look, shaped, vdir);
             if (marks && surface != ImpactSurface.Metal && (X > 0f || L > 0.25f))
                 Mark(point, n, along, X > 0f ? 1.4f * X : 0.8f * L, X > 0f ? 1f : 1f + 3f * graze, X > 0f);
+        }
+
+        /// <summary>
+        /// The plugin's own rule when the game does not say (the owner's, 2026-12-06), by which face of the tank was struck -
+        /// the turret's facing for the turret, the hull's for the rest - seen from where the round came:
+        ///   front (within frontArc of straight ahead): never through - glancing (below ricochetBelow) it skips off, else it is stopped;
+        ///   side: square-on (sidePenetrateAngle and up) through, glancing it skips off, in between stopped;
+        ///   rear (within rearArc of straight behind): always through.
+        /// Small rounds (below minPenetratingL: machine guns) and high explosive never get through (a shaped charge does);
+        /// explosive rounds never skip (their fuze).
+        /// Something that is not a tank: stopped (or the ballistics' ricochet).
+        /// </summary>
+        public ImpactOutcome ArmourRule(Collider hit, Vector3 vdir, float angle, float L, float X, bool ricochet, bool shaped = false)
+        {
+            var tank = hit ? hit.GetComponentInParent<TankController>() : null;
+            ImpactOutcome o;
+            if (!tank) o = ricochet ? ImpactOutcome.Ricochet : ImpactOutcome.Stopped;
+            else
+            {
+                // the face's front: the tank's for the hull, the gun's for the turret (the hull / turret parts' own axes are
+                // the modelling tool's - an imported model's hull 'forward' may point up - so they are not used)
+                bool onTurret = tank.turret && hit.transform.IsChildOf(tank.turret);
+                Transform bore = tank.muzzle ? tank.muzzle : tank.gun;
+                Vector3 up = tank.transform.up;
+                Vector3 front = Vector3.ProjectOnPlane(onTurret && bore ? bore.forward : tank.transform.forward, up);
+                if (front.sqrMagnitude < 1e-6f) front = Vector3.ProjectOnPlane(tank.transform.forward, up);
+                Vector3 from = Vector3.ProjectOnPlane(-vdir, up);   // towards where it came from, flat
+                float az = from.sqrMagnitude > 1e-8f ? Vector3.Angle(from, front) : 90f;   // 0 from straight ahead .. 180 from behind
+                bool glancing = angle < ricochetBelow;
+                if (az >= 180f - rearArc) o = ImpactOutcome.Penetrated;
+                else if (az <= frontArc) o = glancing || ricochet ? ImpactOutcome.Ricochet : ImpactOutcome.Stopped;
+                else o = angle >= sidePenetrateAngle ? ImpactOutcome.Penetrated : glancing || ricochet ? ImpactOutcome.Ricochet : ImpactOutcome.Stopped;
+                if (o == ImpactOutcome.Penetrated && (X > 0f ? !shaped : L < minPenetratingL)) o = ricochet ? ImpactOutcome.Ricochet : ImpactOutcome.Stopped;   // (high explosive bursts on the plate)
+            }
+            if (o == ImpactOutcome.Ricochet && X > 0f) o = ImpactOutcome.Stopped;   // a fuzed round bursts where it strikes
+            return o;
+        }
+
+        // ---- a round on armour (TANK_HIT_FX_STUDY.md, phase 1)
+        void Armour(Vector3 point, Vector3 n, Vector3 vdir, float speed, float L, float X, ImpactOutcome outcome, Collider hit)
+        {
+            bool pen = outcome == ImpactOutcome.Penetrated, rico = outcome == ImpactOutcome.Ricochet;
+            float fast = Mathf.Clamp01((speed - 250f) / 350f);   // only a fast round flashes and throws burning bits (not a falling wreck)
+            if (X <= 0f)
+            {
+                // B: the flash - 1-2 frames of white, and a light as short (a thick plate flashes brighter and longer)
+                float cine = cinematic * fast;
+                if (fast > 0f)
+                {
+                    float k = (pen ? 1.25f : rico ? 0.55f : 1f) * fast;
+                    Core(point + n * 0.06f, (0.1f + 0.75f * L) * k * (1f + 0.8f * cine), 0.03f + 0.03f * cine, 3e6f);
+                    if (L > 0.3f) Light(point + n * 0.5f, 1.2e6f * L * L * k * (1f + 2f * cine), 0.035f + 0.05f * cine);   // (in daylight it hardly lights the hull)
+                    if (cine > 0f) ImpactBurst(point, n, vdir, L, outcome, cine, hit);
+                }
+                // C: steel sparks and burning fragments (more and longer streaked as the look goes cinematic)
+                float burning = Mathf.Clamp01((L - 0.3f) / 0.6f) * burningFragments * fast * (rico ? 0.4f : 1f);
+                Sparks(point, n, vdir, L, (rico ? 0.7f : 1f) * (1f + 0.8f * cine), outcome, burning, hit, streak: 1f + 0.8f * cine);
+                // D: the round itself, glowing as it flies off
+                if (rico) RicochetStreak(point, n, vdir, speed, L, hit, whoosh: true);
+            }
+            else
+            {
+                // E's sparks: the warhead's body and fuze, out all round (the soot and flash are the explosion's)
+                Sparks(point, n, -n, 0.4f + 0.3f * X, 1f, ImpactOutcome.Stopped, 0.3f * burningFragments, hit, radial: true);
+            }
+            // A: the vehicle's dust and paint knocked off, a pale cloud bulging out over 2-3 frames
+            VehicleDust(point, n, vdir, X > 0f ? 0.45f * X : L * (pen ? 0.9f : rico ? 0.5f : 1f), X > 0f, rico);   // (a burst's own smoke is the main thing)
+        }
+
+        /// <summary>A: the dust, dried mud and paint knocked off the hull - a pale, lumpy cloud that bulges out from the hit in
+        /// a few frames (from range the most visible thing about a hit: 2-3 times the hull for an APFSDS) and drifts.</summary>
+        void VehicleDust(Vector3 point, Vector3 n, Vector3 vdir, float s, bool blast, bool rico = false)
+        {
+            if (vehicleDustAmount <= 0f || s <= 0.02f) return;
+            float ss = Mathf.Sqrt(s);
+            Vector3 refl = Vector3.Reflect(vdir, n);
+            Vector3 axis = (n * 1.4f + refl * (blast ? 0f : 0.6f)).normalized;
+            Vector3 t0 = Perp(n), t1 = Vector3.Cross(n, t0);
+            var atl = FlashAtlas.Default;
+            int sA = atl != null ? atl.Slice("hit puff") : -1, sB = atl != null ? atl.Slice("hit puff b") : -1, sW = atl != null ? atl.Slice("hit wisp") : -1;
+            if (sA >= 0 && sB >= 0)
+            {
+                // the baked puffs (bursts simulated in the air, even all round: lumpy, nothing cut off under them), round
+                // cards (the same width from any side), each in its own size and time (Hopkinson: a smaller puff plays
+                // faster), each thrown off the plate its own way and stopped by the air: the main cloud out of the hit
+                // (leaning the way the round went on - well along it for a ricochet), more round it for a heavy hit, and
+                // thin wisps shaken off the plate round it, sliding out along it
+                float amt = Mathf.Min(1.5f, vehicleDustAmount);
+                Vector3 outDir = blast ? n : (n * 1.2f + refl * (rico ? 0.9f : 0.3f)).normalized;
+                int nm = s > 0.45f ? 3 : s > 0.2f ? 2 : 1;
+                for (int i = 0; i < nm; i++)
+                {
+                    float k = (i == 0 ? 0.5f : 0.26f + 0.18f * R()) * s;
+                    Vector3 d = i == 0 ? outDir : Cone(outDir, 60f);
+                    Vector3 off = d * (i == 0 ? 0.7f : 0.8f + 0.5f * R()) * s;   // (its middle well off the plate: a card close to it faded into it, only its top showed - a column)
+                    Color c = Color.Lerp(vehicleDust, vehicleDust * 0.85f, R());
+                    Baked(R() < 0.5f ? sA : sB, point + off, k * PuffGrow, null, Mathf.Clamp(k * 1.3f, 0.3f, 1.2f), (0.8f - 0.1f * i) * amt, c, 0f, 2.2f, 0f, 0.3f * s,   // (baked 7 s: it plays almost to the end, held only briefly)
+                          vel: d * (i == 0 ? 3.5f : 4.5f + 3f * R()) * ss, drag: 2.2f, raised: true, soft: 0.4f);
+                }
+                int ns = s > 0.25f ? 2 + Mathf.RoundToInt(2f * R()) : 0;
+                for (int i = 0; i < ns; i++)
+                {
+                    float a = R() * 6.283f, k = (sW >= 0 ? 0.3f + 0.2f * R() : 0.15f + 0.1f * R()) * s;
+                    Vector3 tang = t0 * Mathf.Cos(a) + t1 * Mathf.Sin(a);
+                    Baked(sW >= 0 ? sW : sB, point + n * 0.35f * s + tang * (0.4f + 0.5f * R()) * s, k * (sW >= 0 ? WispGrow : PuffGrow), null, Mathf.Clamp(k * 1.6f, 0.3f, 1f),
+                          0.55f * amt, Color.Lerp(vehicleDust, Color.white, 0.1f), 0f, 1.6f, 0f, 0.2f * s,
+                          vel: (tang * (2f + 3f * R()) + n * 0.6f) * ss, drag: 2.5f, raised: true, delay: 0.01f * R(), soft: 0.3f);
+                }
+                return;
+            }
+            // (an atlas without them: soft lumps)
+            // lumps: most bulge straight out of the hit, some shaken off the plate round it (the whole hull rings)
+            int nd = Mathf.Clamp(Mathf.RoundToInt((3f + 12f * s) * vehicleDustAmount), 1, 22);
+            for (int i = 0; i < nd; i++)
+            {
+                bool shaken = i % 5 >= 3;
+                Vector3 d = shaken ? Cone(n, 40f) : Cone(axis, 70f);
+                float a = R() * 6.283f, rr = (0.3f + 0.7f * R()) * 1.1f * s;
+                Vector3 at = point + n * 0.15f * s + (shaken ? (t0 * Mathf.Cos(a) + t1 * Mathf.Sin(a)) * rr : d * 0.25f * s);
+                float w = (0.32f + 0.35f * R()) * s * (shaken ? 0.8f : 1f);
+                Color c = Color.Lerp(vehicleDust, vehicleDust * 0.8f, R());
+                Dust(at, c, w, 1.7f + 0.6f * R(), 0.55f + 0.25f * R(), d * (shaken ? 3f + 4f * R() : 10f + 22f * R()) * ss,
+                     (2.2f + 2.2f * R()) * (0.7f + 0.3f * ss), 8f, 0.08f, 0.06f, 0.003f * i);
+            }
         }
 
         // ---- soil thrown by the round itself
@@ -288,12 +456,102 @@ namespace TankRig.FX
             }
         }
 
+        /// <summary>The blast wave of a big explosion on a vehicle (an ammunition fire throwing the turret off) running out
+        /// over the ground round it: the loose stuff on the ground - clods, grit, stones - is picked up all round the hull and
+        /// thrown outwards and up, and a ring of dust is pushed out flat along the ground. 'centre' is the blast's centre;
+        /// nothing is picked up under anything that belongs to 'ignore' (the hull, the turret); 'inner'..'outer' (m) is the
+        /// ring the wave throws things from; 'power' scales the amount and the speed (1 = a main battle tank's magazine).</summary>
+        public void GroundShock(Vector3 centre, float inner, float outer, float power, params Transform[] ignore)
+        {
+            float k = Mathf.Sqrt(Mathf.Max(power, 0.05f));
+            int n = Mathf.RoundToInt(420f * power * debrisAmount);
+            int nd = Mathf.RoundToInt(90f * power * dustAmount);
+            float falloff = 0.45f * (outer - inner) + 1f;
+            if (rocks == null) rocks = GroundLook.MakeRocks(6);
+            for (int i = 0, tries = 0; i < n + nd && tries < (n + nd) * 3; tries++)
+            {
+                bool dust = i >= n;
+                float az = R() * Mathf.PI * 2f;
+                Vector3 outDir = new Vector3(Mathf.Cos(az), 0f, Mathf.Sin(az));
+                float r = Mathf.Lerp(inner, outer, dust ? Mathf.Sqrt(R()) * 0.7f : Mathf.Pow(R(), 1.5f));
+                Vector3 top = centre + outDir * r + Vector3.up * 8f;
+                // the ground there (nothing under the hull: the first thing straight down is the tank)
+                int hits = Physics.RaycastNonAlloc(top, Vector3.down, GroundLook.Hits, 30f, ~0, QueryTriggerInteraction.Ignore);
+                RaycastHit g = default; float best = float.MaxValue; bool mine = false;
+                for (int hi = 0; hi < hits; hi++)
+                {
+                    var h = GroundLook.Hits[hi];
+                    if (h.distance >= best) continue;
+                    best = h.distance; g = h;
+                    mine = false;
+                    foreach (var t in ignore) if (t && h.collider.transform.IsChildOf(t)) { mine = true; break; }
+                }
+                if (best == float.MaxValue || mine) continue;
+                i++;
+                var surface = SurfaceOf(g.collider);
+                if (surface == ImpactSurface.Metal) continue;
+                Look look = LookAt(g.point, g.collider);
+                float s = 0.35f + 0.65f / (1f + ((r - inner) / falloff) * ((r - inner) / falloff));   // weaker further out
+                float gy = g.point.y;
+                Vector3 nrm = g.normal.sqrMagnitude > 0.5f ? g.normal : Vector3.up;
+                Vector3 at = g.point + nrm * 0.04f;
+                float arrive = r / (420f + 200f * s);   // when the wave gets there (supersonic near the hull)
+                if (dust)
+                {
+                    // the dust kicked up and pushed out flat: a fast ring racing out over the ground, braked by the air
+                    // (smooth, low, many: lumpy round puffs read as a ring of cotton balls)
+                    float w = (0.45f + 0.45f * R()) * k;
+                    Dust(at + Vector3.up * w * 0.2f, Color.Lerp(look.dust, look.soil, 0.15f + 0.35f * R()), w, 3.5f + 1.5f * R(), 0.3f + 0.25f * s,
+                         outDir * (18f + 18f * R()) * s * k + Vector3.up * (0.4f + 1.2f * R()), 2.5f + 2.5f * R(), 2.0f, 0.1f, 0.3f, arrive, billow: false);
+                    continue;
+                }
+                float pick = R();
+                Vector3 dir = (outDir * Mathf.Cos(0.35f * (R() - 0.5f)) + Vector3.Cross(Vector3.up, outDir) * 0.25f * (R() - 0.5f)).normalized;
+                if (pick < 0.45f && surface == ImpactSurface.Soil)
+                {
+                    // clods: lumps of the ground, trailing a little dust where the big ones come down
+                    float w = (0.04f + 0.14f * Mathf.Pow(R(), 2.2f)) * (0.7f + 0.4f * s);
+                    float sp = (7f + 16f * R()) * s * k * Mathf.Clamp(Mathf.Sqrt(0.06f / w), 0.7f, 1.4f);
+                    Vector3 v = dir * sp + Vector3.up * sp * (0.35f + 0.6f * R());
+                    Fall(new GunFlashFX.Particle
+                    {
+                        pos = at, type = (float)GunFlashFX.PType.Mud, axis = -v.normalized, width = w, intensity = 0.9f, seed = R() * 100f, life = 1f,
+                        extra = new Vector4(look.soil.r * (0.75f + 0.45f * R()), look.soil.g * (0.75f + 0.45f * R()), look.soil.b * (0.75f + 0.45f * R()), 0.035f),
+                    }, v, 0.9f, 0.4f, gy, w > 0.07f, look.dust);
+                }
+                else if (pick < 0.75f)
+                {
+                    // grit: fast and low
+                    Vector3 v = dir * (12f + 22f * R()) * s * k + Vector3.up * (2f + 8f * R()) * s * k;
+                    Fall(new GunFlashFX.Particle
+                    {
+                        pos = at, type = (float)GunFlashFX.PType.Grain, axis = new Vector3(look.soil.r, look.soil.g, look.soil.b),
+                        width = 0.008f + 0.014f * R(), intensity = 1f, seed = R() * 100f, life = 1f,
+                    }, v, 2.5f, 0.3f, gy, false, look.dust);
+                }
+                else if (look.shades != null && stones.Count < maxStones)
+                {
+                    // stones (lit meshes of the ground's own look): they tumble out and lie where they land
+                    float size = Mathf.Lerp(0.02f, 0.2f, Mathf.Pow(R(), 3f));
+                    float sp = (6f + 15f * R()) * s * k * Mathf.Clamp(Mathf.Sqrt(0.04f / size), 0.6f, 1.5f);
+                    stones.Add(new Stone
+                    {
+                        pos = at + Vector3.up * size * 0.5f, vel = dir * sp + Vector3.up * sp * (0.3f + 0.7f * R()),
+                        spin = Random.insideUnitSphere * 900f, rot = Random.rotationUniform, size = size, groundY = gy,
+                        shape = rng.Next(rocks.Length), mat = look.shades[rng.Next(look.shades.Length)],
+                    });
+                }
+            }
+            GroundShocks++;
+        }
+
         // ---- an explosion (HE, HEAT, autocannon HE)
-        void Explosion(Vector3 point, Vector3 n, float X, ImpactSurface surface, Look look, bool shaped = false)
+        void Explosion(Vector3 point, Vector3 n, float X, ImpactSurface surface, Look look, bool shaped = false, Vector3 vdir = default)
         {
             Explosions++;
             float sx = Mathf.Sqrt(X);
             Vector3 c = point + n * 0.15f * X;
+            if (surface == ImpactSurface.Metal && shaped) { HeatBurst(c, n, X); return; }
             // the flash, burning gas (it makes heat haze), the light
             Core(c, 1.3f * X, 0.05f, 2.5e6f);
             int nf = 3 + Mathf.RoundToInt(2f * R());
@@ -305,10 +563,10 @@ namespace TankRig.FX
                     pos = c + d * 0.4f * X, type = (float)GunFlashFX.PType.Fire, width = (0.6f + 0.5f * R()) * X, intensity = 1.6e6f, seed = R() * 100f, life = 1f,
                 }, (0.1f + 0.12f * R()) * sx, d * (5f + 9f * R()) * sx, 7f, 0f, 0f);
             }
-            Light(c + n * 0.5f * X, 3e7f * X * X, 0.12f * sx);
             bool ground = surface != ImpactSurface.Metal;
+            Light(c + n * 0.5f * X, (ground ? 3e7f : 6e6f) * X * X, 0.12f * sx);   // (on a tank the light is close to the hull: less of it)
             Color smokeCol = Color.Lerp(new Color(0.10f, 0.095f, 0.09f), look.soil, ground ? 0.35f : 0f);
-            if (!ground) { DarkSmoke(c, n, X, smokeCol); return; }   // on a tank: no soil, the products' smoke
+            if (!ground) { if (!SootCards(c, n, X, smokeCol, 0.55f, 0.9f)) DarkSmoke(c, n, X, smokeCol); return; }   // on a tank: no soil, the products' smoke
             // the simulated burst (GroundBurstSim, baked for 2.5 kg TNT): its soil and dust, and its dark products with the
             // fireball's glow - scaled to this charge by the cube root in size and in time (Hopkinson-Cranz)
             var atl = FlashAtlas.Default;
@@ -390,6 +648,27 @@ namespace TankRig.FX
             if (fragments) Fragments(c, n, X);
         }
 
+        /// <summary>A burst's products in the air (on armour): the baked soot burst (lumpy, glowing for its first moments, black,
+        /// nothing cut off under it) - one card of size kMain x X and two smaller ones beside it. False: no such slice.</summary>
+        bool SootCards(Vector3 c, Vector3 n, float X, Color col, float kMain, float stretch)
+        {
+            var at = FlashAtlas.Default;
+            int sl = at != null ? at.Slice("soot burst") : -1;
+            if (sl < 0) return false;
+            float amt = Mathf.Min(1.5f, dustAmount);
+            float sx = Mathf.Sqrt(X);
+            Baked(sl, c + n * 0.6f * X, kMain * X * SootGrow, null, stretch * sx, amt, col, burstGlow * 0.35f, 2.5f, 0f, 0.4f,
+                  vel: n * 4f * sx, drag: 2.5f, raised: true, soft: 0.5f);   // (the flash is the Core and the flames: the products only glow faintly)
+            for (int i = 0; i < 2; i++)
+            {
+                Vector3 d = Cone(n, 70f);
+                Baked(sl, c + d * 0.6f * X, (0.3f + 0.15f * R()) * X * SootGrow, null, 0.6f * stretch * sx, 0.8f * amt,
+                      Color.Lerp(col, new Color(0.16f, 0.15f, 0.14f), 0.4f * R()), burstGlow * 0.2f, 2f, 0f, 0.3f,
+                      vel: d * (5f + 4f * R()) * sx, drag: 2.5f, raised: true, soft: 0.5f);
+            }
+            return true;
+        }
+
         /// <summary>Dark smoke: the explosion's own products, low in the middle of the cloud, rising slowly.</summary>
         void DarkSmoke(Vector3 c, Vector3 n, float X, Color smokeCol)
         {
@@ -438,19 +717,199 @@ namespace TankRig.FX
                 }, Cone(n, 35f) * (2f + 5f * R()), 3f, 0.2f, f.point.y, false, f.look.dust);
         }
 
-        // ---- sparks off metal or stone
-        void Sparks(Vector3 point, Vector3 n, Vector3 vdir, float L, float k)
+        /// <summary>E: a shaped charge bursting on armour - a few frames of orange-white flash, a dark grey-black soot puff that
+        /// grows to about the size of a turret in half a second and then drifts off (the jet itself is not seen).
+        /// (Its fragments' sparks and the vehicle's dust come from Armour.)</summary>
+        void HeatBurst(Vector3 c, Vector3 n, float X)
         {
-            int ns = Mathf.Clamp(Mathf.RoundToInt((10f + 40f * L) * k), 3, 90);
-            Vector3 dir = Vector3.Slerp(n, Vector3.Reflect(vdir, n), 0.6f).normalized;
+            float sx = Mathf.Sqrt(X);
+            float cb = 1f + 0.6f * cinematic;   // (the game look: a bigger, longer fireball)
+            Core(c, 1.2f * X * cb, 0.05f * cb, 3e6f);
+            int nf = 3 + Mathf.RoundToInt(2f * R() + 4f * cinematic);
+            for (int i = 0; i < nf; i++)
+            {
+                Vector3 d = Cone(n, 80f);
+                Add(new GunFlashFX.Particle
+                {
+                    pos = c + d * 0.25f * X, type = (float)GunFlashFX.PType.Fire, width = (0.45f + 0.35f * R()) * X * cb, intensity = 2e6f, seed = R() * 100f, life = 1f,
+                }, (0.05f + 0.05f * R()) * sx * cb, d * (8f + 10f * R()) * sx, 9f, 0f, 0f);
+            }
+            Light(c + n * 0.5f * X, 2e6f * X * X * (1f + 2f * cinematic), 0.07f * sx * cb);
+            // the soot: thrown out fast and stopped hard by the air, so it stands as a lumpy ball in about half a second
+            Color soot = new Color(0.075f, 0.07f, 0.066f);
+            if (SootCards(c, n, X, soot, 0.55f, 0.75f)) return;
+            int ns = Mathf.RoundToInt((11f + 5f * X) * dustAmount);
             for (int i = 0; i < ns; i++)
             {
-                Vector3 v = Cone(dir, 55f) * (15f + 45f * R()) * (0.6f + 0.4f * Mathf.Sqrt(L));
-                Fall(new GunFlashFX.Particle
-                {
-                    pos = point + n * 0.02f, type = (float)GunFlashFX.PType.Spark, axis = v.normalized, vel = v, width = 0.008f * (1f + L), intensity = 2.4e5f, seed = R() * 100f, life = 1f,
-                }, v, 1.5f, 0.25f + 0.35f * R(), -1e6f, false, Color.black);
+                Vector3 d = Cone(n, 85f);
+                Dust(c + d * 0.2f * X, Color.Lerp(soot, new Color(0.16f, 0.15f, 0.14f), 0.5f * R() * R()), (0.7f + 0.35f * R()) * X, 1.2f + 0.5f * R(), 0.75f + 0.2f * R(),
+                     d * (9f + 9f * R()) * sx, (4.5f + 3f * R()) * (0.8f + 0.2f * X), 6f, 0.1f, 0.35f, 0.01f * R());
             }
+        }
+
+        /// <summary>
+        /// C: sparks off metal or stone. Steel sparks: hot bits of the armour and the round, gold cooling to orange, short;
+        /// about a third burst into a little star as their carbon burns. Burning fragments (burning > 0: count against the
+        /// round's size): white, bigger, 0.5-2 s, twinkling, falling (many with depleted uranium).
+        /// Direction: stopped / ricochet - splashed out along the surface toward the reflection (wide for a square hit,
+        /// a narrow fan ahead for a glancing one); penetrated - mostly on along the shot line (into the vehicle: seen only
+        /// through openings) with some blown back out of the hole; radial - out all round (a warhead's fragments).
+        /// </summary>
+        void Sparks(Vector3 point, Vector3 n, Vector3 vdir, float L, float k, ImpactOutcome outcome = ImpactOutcome.Stopped, float burning = 0f, Collider hit = null, bool radial = false, float streak = 1f)
+        {
+            float sl = 0.6f + 0.4f * Mathf.Sqrt(L);
+            float gy = burning > 0f ? GroundUnder(point, hit) : -1e6f;
+            int ns = Mathf.Clamp(Mathf.RoundToInt((10f + 40f * L) * k * sparkAmount), Mathf.Min(3, Mathf.CeilToInt(3f * sparkAmount)), 140);
+            for (int i = 0; i < ns; i++)
+            {
+                Vector3 d = SparkDir(n, vdir, outcome, radial, 1f);
+                float sp = (15f + 45f * R()) * sl * (outcome == ImpactOutcome.Penetrated && Vector3.Dot(d, n) < 0f ? 1.6f : 1f);
+                float heat = 0.66f + 0.2f * R();
+                HotBit(point + n * 0.02f, d * sp * (0.8f + 0.2f * streak), 0.0035f * (1f + 0.6f * L), 1.3e5f, 0.2f + 0.35f * R(), heat, 0.45f, 0, 0.004f * streak, 1.5f, 9.81f, -1e6f,
+                       R() < 0.35f ? 0f : -1f);
+            }
+            int nb = Mathf.Clamp(Mathf.RoundToInt((3f + 14f * L) * burning), 0, 60);
+            for (int i = 0; i < nb; i++)
+            {
+                Vector3 d = SparkDir(n, vdir, outcome, radial, 1.25f);
+                float sp = (6f + 28f * R()) * sl;
+                float life = 0.5f + 1.5f * R() * R();
+                HotBit(point + n * 0.03f, d * sp, (0.007f + 0.007f * R()) * (0.8f + 0.4f * L), 2.5e5f, life, 1.12f + 0.1f * R(), 0.35f, 1, 0.006f, 0.7f, 9.81f, gy);
+            }
+        }
+
+        Vector3 SparkDir(Vector3 n, Vector3 vdir, ImpactOutcome outcome, bool radial, float wider)
+        {
+            if (radial)
+            {
+                Vector3 r = Cone(n, 88f);
+                return (Vector3.ProjectOnPlane(r, n) * 1.3f + n * Mathf.Max(0.08f, Vector3.Dot(r, n)) * 0.6f).normalized;
+            }
+            if (outcome == ImpactOutcome.Penetrated)
+                return R() < 0.4f ? Cone(vdir, 30f * wider) : Cone((n * 0.8f - vdir * 0.4f).normalized, 45f * wider);   // on into the vehicle (behind-armour cone) / back out of the hole
+            float headOn = Mathf.Clamp01(Vector3.Dot(-vdir, n));   // 1 straight in .. 0 grazing
+            Vector3 refl = Vector3.Reflect(vdir, n);
+            Vector3 d = Cone(refl, (20f + 60f * headOn) * wider);
+            float up = Mathf.Max(Vector3.Dot(d, n), 0f);
+            d = Vector3.ProjectOnPlane(d, n) + n * Mathf.Max(up * (1f - 0.6f * headOn), 0.04f);   // a splash along the plate, not a fountain
+            return d.normalized;
+        }
+
+        /// <summary>The game / film look of a hit (cinematic: 0..1): a burst of orange-white fire out of the hit for a tenth
+        /// of a second (blown back out of the hole for a penetration, thrown along the bounce for a ricochet) and embers
+        /// floating off it. (World of Tanks 2.4 draws a non-penetration as a fiery burst about twice a turret with long
+        /// streak sparks and embers, gone to a grey haze in half a second; real footage shows only a frame or two of white.)</summary>
+        void ImpactBurst(Vector3 point, Vector3 n, Vector3 vdir, float L, ImpactOutcome outcome, float c, Collider hit)
+        {
+            bool pen = outcome == ImpactOutcome.Penetrated, rico = outcome == ImpactOutcome.Ricochet;
+            Vector3 refl = Vector3.Reflect(vdir, n);
+            Vector3 axis = rico ? (refl + n * 0.3f).normalized : pen ? (n * 0.8f - vdir * 0.4f).normalized : n;
+            float s = Mathf.Clamp(L, 0.15f, 1.6f) * (pen ? 1.25f : rico ? 0.75f : 1f) * c, ss = Mathf.Sqrt(s);
+            int nf = 6 + Mathf.RoundToInt(4f * R());
+            for (int i = 0; i < nf; i++)
+            {
+                Vector3 d = Cone(axis, rico ? 25f : 70f);
+                Add(new GunFlashFX.Particle
+                {
+                    pos = point + n * 0.1f + d * 0.25f * s, type = (float)GunFlashFX.PType.Fire, width = (0.5f + 0.45f * R()) * s, intensity = 9e5f, seed = R() * 100f, life = 1f,
+                }, (0.12f + 0.12f * R()) * (0.7f + 0.3f * ss), d * (6f + 9f * R()) * ss * (rico ? 1.8f : 1f), 7f, 0f, 0f, 0.01f * R());
+            }
+            // embers: orange, small, twinkling, carried off slowly (they hang in the smoke)
+            float gy = GroundUnder(point, hit);
+            int ne = Mathf.Clamp(Mathf.RoundToInt((8f + 25f * L) * c * sparkAmount), 0, 80);
+            for (int i = 0; i < ne; i++)
+            {
+                Vector3 d = Cone(axis, rico ? 35f : 80f);
+                HotBit(point + n * 0.05f, d * (2f + 9f * R()) * ss, 0.004f + 0.004f * R(), 8e4f, 0.6f + 1.0f * R(), 0.8f + 0.12f * R(), 0.3f, 1, 0.003f, 2.5f, 2.5f, gy);
+            }
+        }
+
+        /// <summary>D: a ricochet - the round itself, heated white by the strike, flying off (not the tracer: every round).
+        /// whoosh: with it, along the same line, a tight fan of fast long sparks and a string of thin smoke torn off with it
+        /// (the game / film read of a bounce: everything streams off the way the round went).</summary>
+        void RicochetStreak(Vector3 point, Vector3 n, Vector3 vdir, float speed, float L, Collider hit, bool whoosh = false)
+        {
+            if (speed < 120f) return;
+            Vector3 refl = Vector3.Reflect(vdir, n);
+            Vector3 side = Vector3.Cross(n, refl);
+            refl = Quaternion.AngleAxis((R() - 0.5f) * 36f, n) * refl;
+            refl = Quaternion.AngleAxis(-(2f + 12f * R()), side.sqrMagnitude > 1e-6f ? side.normalized : Vector3.right) * refl;
+            if (Vector3.Dot(refl, n) < 0.05f) refl = (refl + n * 0.1f).normalized;
+            float v = speed * (0.35f + 0.25f * R());
+            float big = Mathf.Clamp(L, 0.1f, 1.4f);
+            HotBit(point + n * 0.05f, refl * v, 0.012f + 0.02f * big, 1.2e6f * (0.4f + big), 0.25f + 0.3f * big, 1.2f, 0.5f, 2, 0.012f, 0.05f, 9.81f, -1e6f);
+            if (whoosh) RicochetWhoosh(point, n, refl, L);
+        }
+
+        /// <summary>A ricochet's whoosh along the bounce (dir): sparks in a tight fan, fast and long-streaked, and thin smoke
+        /// strung out along it - the first torn off fastest and flung furthest, all stopped hard by the air.</summary>
+        void RicochetWhoosh(Vector3 point, Vector3 n, Vector3 dir, float L)
+        {
+            float s = Mathf.Clamp(L, 0.15f, 1.5f), ss = Mathf.Sqrt(s);
+            int ns = Mathf.Clamp(Mathf.RoundToInt((12f + 40f * L) * sparkAmount), 4, 120);
+            for (int i = 0; i < ns; i++)
+            {
+                Vector3 d = Cone(dir, 3f + 15f * R() * R());
+                if (Vector3.Dot(d, n) < 0.02f) d = (d + n * 0.05f).normalized;
+                HotBit(point + n * 0.03f, d * (60f + 90f * R()) * ss, 0.003f * (1f + 0.6f * L), 1.5e5f, 0.12f + 0.25f * R(), 0.75f + 0.25f * R(), 0.5f, 0, 0.006f, 2f, 9.81f, -1e6f,
+                       R() < 0.25f ? 0f : -1f);
+            }
+            var atl = FlashAtlas.Default;
+            int sW = atl != null ? atl.Slice("hit wisp") : -1;
+            if (sW < 0 || vehicleDustAmount <= 0f) return;
+            float amt = Mathf.Min(1.5f, vehicleDustAmount);
+            int nw = 3 + Mathf.RoundToInt(2f * s);
+            for (int i = 0; i < nw; i++)
+            {
+                float f = (i + 0.5f) / nw;
+                Vector3 d = Cone(dir, 8f);
+                float k = (0.3f + 0.3f * f) * s;
+                Color c = Color.Lerp(vehicleDust, new Color(0.55f, 0.54f, 0.52f), 0.4f + 0.3f * R());
+                Baked(sW, point + n * 0.3f * s + d * 0.3f * s * f, k * WispGrow, null, Mathf.Clamp(k * 1.6f, 0.3f, 1f), Mathf.Min(1f, (0.95f - 0.25f * f) * amt), c, 0f, 1.2f, 0f, 0.15f * s,
+                      vel: d * (6f + 36f * (1f - f)) * ss, drag: 4f, raised: true, delay: 0.004f * i, soft: 0.3f);
+            }
+        }
+
+        /// <summary>A hot bit of metal drawn as a streak (Spark): heat on the GFBlackbody scale (0.75 gold, 1 white, above whiter),
+        /// cooling by 'cool' over its life; kind 0 steel spark, 1 burning fragment (twinkles), 2 ricocheting round; shutter:
+        /// its streak = speed x shutter. burst: -1 none, 0 picks an age.</summary>
+        void HotBit(Vector3 pos, Vector3 vel, float width, float radiance, float life, float heat, float cool, int kind, float shutter, float drag, float gravity, float groundY, float burst = -1f)
+        {
+            if (puffs.Count >= maxParticles) return;
+            puffs.Add(new Puff
+            {
+                p = new GunFlashFX.Particle
+                {
+                    pos = pos, type = (float)GunFlashFX.PType.Spark, axis = vel.sqrMagnitude > 1e-6f ? vel.normalized : Vector3.up, vel = vel, width = width, intensity = radiance,
+                    seed = R() * 100f, life = 1f, extra = new Vector4(heat, kind, shutter, cool),
+                },
+                life = Mathf.Max(life, 0.02f), vel = vel, drag = drag, gravity = gravity, groundY = groundY, slice = -1, albedo = Color.black,
+                burst = burst >= 0f ? life * (0.35f + 0.45f * R()) : 0f,
+            });
+        }
+
+        /// <summary>A steel spark's carbon burst: a few tiny, brighter sparks thrown out round it, and the spark is gone.</summary>
+        void StarBurst(in Puff q)
+        {
+            float heat = q.p.extra.x - q.p.extra.w * (q.age / q.life) + 0.12f;
+            int nc = 3 + Mathf.RoundToInt(2f * R());
+            for (int i = 0; i < nc; i++)
+            {
+                Vector3 v = q.vel * 0.35f + Cone(q.vel.sqrMagnitude > 1e-4f ? q.vel.normalized : Vector3.up, 150f) * (3f + 6f * R());
+                HotBit(q.p.pos, v, q.p.width * 0.6f, q.p.intensity * 1.2f, 0.05f + 0.08f * R(), heat, 0.6f, 0, 0.004f, 3f, 4f, -1e6f);
+            }
+        }
+
+        /// <summary>The ground under a hit on something (a tank): the terrain, else the first thing below that is not part of it.</summary>
+        float GroundUnder(Vector3 p, Collider hit)
+        {
+            var ter = Terrain.activeTerrain;
+            if (ter) return ter.SampleHeight(p) + ter.transform.position.y;
+            Transform root = hit ? (hit.attachedRigidbody ? hit.attachedRigidbody.transform : hit.transform.root) : null;
+            float best = p.y - 3f, bd = 1e9f;
+            foreach (var h in Physics.RaycastAll(p + Vector3.up * 0.1f, Vector3.down, 60f, ~0, QueryTriggerInteraction.Ignore))
+                if (h.distance < bd && (!root || !h.transform.IsChildOf(root))) { bd = h.distance; best = h.point.y; }
+            return best;
         }
 
         // ------------------------------------------------------------------ helpers that add things
@@ -467,8 +926,15 @@ namespace TankRig.FX
         }
 
         /// <summary>A baked cloud (FlashAtlas slice, baked for a 120 mm blast; k = its size against that), round (it keeps its
-        /// width seen from any side), its time stretched by 'stretch', with its top-down partner where the atlas has one.</summary>
-        void Baked(int slice, Vector3 ground, float k, Vector3? dir, float stretch, float opacity, Color albedo, float emission = 0f, float fadeOut = 1.2f, float lifeCap = 0f, float linger = 0f, float endT = 0f)
+        /// width seen from any side), its time stretched by 'stretch', with its top-down partner where the atlas has one.
+        /// vel / drag: thrown off (slowed by the air to the wind's drift); raised: a cloud baked in the air (its top-down
+        /// partner faces the camera instead of lying flat).</summary>
+        // the puffs in the air are baked mass-true now (the old bakes swelled 20-60x into a '+' of streaks): their clouds are
+        // about 0.55-0.65 as wide, so their cards are drawn this much larger (the play speed still from the unscaled size)
+        const float PuffGrow = 1.5f, SootGrow = 1.7f, WispGrow = 1.4f;
+
+        void Baked(int slice, Vector3 ground, float k, Vector3? dir, float stretch, float opacity, Color albedo, float emission = 0f, float fadeOut = 1.2f, float lifeCap = 0f, float linger = 0f, float endT = 0f,
+                   Vector3 vel = default, float drag = 0.5f, bool raised = false, float delay = 0f, float soft = 1.5f)
         {
             var at = FlashAtlas.Default;
             if (at == null || opacity <= 0f || puffs.Count >= maxParticles) return;
@@ -504,16 +970,16 @@ namespace TankRig.FX
                     pos = pos, type = (float)GunFlashFX.PType.Sprite, axis = new Vector3(albedo.r, albedo.g, albedo.b), width = half, seed = R() * 100f, life = 1f,
                     delay = elev,   // (the card's direction's elevation: the shader tilts it)
                     extra = new Vector4(3f + (top >= 0 && !oriented ? 10f : 0f), slice, emission, 0f),
-                    extra2 = new Vector4((R() - 0.5f) * 0.08f, 1.5f, 1.0f, (oriented ? 1f : -1f) * (10f + Mathf.Repeat(yaw + Mathf.PI, 2f * Mathf.PI) - Mathf.PI)),
+                    extra2 = new Vector4((R() - 0.5f) * 0.08f, soft, 1.0f, (oriented ? 1f : -1f) * (10f + Mathf.Repeat(yaw + Mathf.PI, 2f * Mathf.PI) - Mathf.PI)),
                 },
                 life = life, slice = slice, bake0 = tm.x, rate = rate, bakeEnd = bakeEnd, opacity = Mathf.Min(1f, opacity), fadeIn = 0.01f, fadeOut = fadeOut,
-                drag = 0.5f, windK = 0.8f, rise = 0.1f, groundY = -1e6f,
+                drag = drag, windK = 0.8f, rise = 0.1f, groundY = -1e6f, vel = vel, delay = delay,
             };
             puffs.Add(q);
             if (top < 0 || oriented) return;   // (a raised cloud has no flat partner)
             q.p.pos = pos + Vector3.up * (at.place[top].y - pl.y) * k;
             q.p.width = half * at.timing[top].w / Mathf.Max(tm.w, 1e-3f);
-            q.p.extra.x = 3f + 20f; q.p.extra.y = top; q.p.extra2.y = 1.0f;
+            q.p.extra.x = 3f + (raised ? 50f : 20f); q.p.extra.y = top; q.p.extra2.y = Mathf.Min(soft, 1.0f);
             q.p.seed = R() * 100f; q.slice = top;
             puffs.Add(q);
         }
@@ -558,6 +1024,12 @@ namespace TankRig.FX
             f.light.range = Mathf.Clamp(Mathf.Sqrt(lumen / 1e4f), 10f, 120f);
             f.peak = lumen; f.age = 0f; f.life = Mathf.Max(life, 0.02f);
             f.light.intensity = lumen; f.light.enabled = true;
+        }
+
+        /// <summary>A scorch mark on the ground (burning wrecks, spot fires).</summary>
+        public void Scorch(Vector3 point, Vector3 normal, float radius)
+        {
+            if (marks) Mark(point, normal.sqrMagnitude > 0.5f ? normal.normalized : Vector3.up, Vector3.forward, radius, 1f, true);
         }
 
         // ---- marks on the ground (HDRP decals): torn soil, or a scorch
@@ -655,7 +1127,8 @@ namespace TankRig.FX
 
         // ------------------------------------------------------------------ what was hit
 
-        ImpactSurface SurfaceOf(Collider c)
+        /// <summary>What a collider is: a tank (metal), something hard (concrete, rock, asphalt...) or soil.</summary>
+        public ImpactSurface SurfaceOf(Collider c)
         {
             if (!c) return ImpactSurface.Soil;
             int id = c.GetInstanceID();
@@ -746,8 +1219,9 @@ namespace TankRig.FX
                 if (q.age >= q.life) { puffs.RemoveAt(i); continue; }
                 if (q.gravity > 0f)
                 {
+                    if (q.burst > 0f && q.age >= q.burst) { q.burst = 0f; StarBurst(q); puffs[i] = q; puffs.RemoveAt(i); continue; }
                     q.vel.y -= q.gravity * dt;
-                    q.vel *= Mathf.Exp(-q.drag * dt);
+                    q.vel = FxWind.Drag(q.vel, W(q.p.pos), q.drag, dt);   // (drag against the moving air: light bits drift, clods hardly)
                     q.p.pos += q.vel * dt;
                     q.p.vel = q.vel;
                     if (q.p.type == (float)GunFlashFX.PType.Mud) q.p.axis = q.vel.sqrMagnitude > 1e-4f ? -q.vel.normalized : q.p.axis;
@@ -768,12 +1242,15 @@ namespace TankRig.FX
                 }
                 else
                 {
-                    if (q.windK > 0f) q.vel += (wind * q.windK + Vector3.up * q.rise - q.vel) * (1f - Mathf.Exp(-Mathf.Max(q.drag, 0.3f) * dt));
-                    else if (q.drag > 0f) q.vel *= Mathf.Exp(-q.drag * dt);
+                    if (q.windK > 0f) q.vel += (W(q.p.pos) * (q.windK * (q.slice >= 0 ? FlashAtlas.FootShare(q.p) : 1f)) + Vector3.up * q.rise - q.vel) * (1f - Mathf.Exp(-Mathf.Max(q.drag, 0.3f) * dt));   // (a baked cloud: its foot; the wind bends its top - Shear)
+                    else if (q.drag > 0f) q.vel = FxWind.Drag(q.vel, W(q.p.pos), q.drag, dt);
                     q.p.pos += q.vel * dt;
                     if (q.slice >= 0)
                     {
-                        q.p.length = FlashAtlas.Default.FrameAt(q.slice, Mathf.Min(q.bake0 + q.age * q.rate, q.bakeEnd));
+                        FlashAtlas.Shear(ref q.p, q.vel, W(q.p.pos), q.windK, q.age, dt);
+                        float bt = q.bake0 + q.age * q.rate;
+                        if (bt > q.bakeEnd) q.p.width *= 1f + FlashAtlas.LingerGrowth(q.bakeEnd, q.rate, (bt - q.bakeEnd) / q.rate) * dt;   // (held on its last frame: still spreading)
+                        q.p.length = FlashAtlas.Default.FrameAt(q.slice, Mathf.Min(bt, q.bakeEnd));
                         float fin = q.fadeIn > 0f ? Mathf.Clamp01(q.age / q.fadeIn) : 1f, fout = q.fadeOut > 0f ? Mathf.Clamp01((q.life - q.age) / q.fadeOut) : 1f;
                         // fading in: the opacity; going: dissolved by the shader (age01 = how far)
                         q.p.intensity = q.opacity * fin * fin * (3f - 2f * fin);

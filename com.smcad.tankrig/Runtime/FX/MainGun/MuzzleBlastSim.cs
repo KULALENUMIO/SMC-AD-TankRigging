@@ -27,6 +27,7 @@ namespace TankRig.FX
         [Header("Smoke")] public float tauMin = 2f, tauMax = 5f, beta = 2.5f, alpha = 0f, restRelax = 0.8f;
         public float vorticity = 0.6f, turb = 30f, turbSize = 2.5f, drag = 0.02f, windCouple = 0.25f;
         public Vector3 wind = new Vector3(1.5f, 0f, 2.5f);   // m/s, world (default: across, away from the side camera, a little downrange)
+        [Tooltip("in play: the wind follows the scene's (FxWind: TankRigWind / WindZone / the default breeze, with gusts) every frame")] public bool sceneWind = true;
         public float dust = 0f;   // old scripted dust ring (replaced by the wind-driven pick-up below)
         [Header("Firing dust (own grid, never mixes with the smoke)")]
         public float dustCell = 0.15f, groundDust = 0.12f, groundRadius = 10f, groundSpeed = 55f, groundLift = 14f, groundWindow = 0.08f, groundCoarse = 0.3f;
@@ -77,7 +78,7 @@ namespace TankRig.FX
 
 
     [ExecuteAlways]
-    public class MuzzleBlastSim : MonoBehaviour
+    public class MuzzleBlastSim : MonoBehaviour, IBlastVolume
     {
         // one simulation grid (its own resolution, cell size and box, in muzzle space)
         class Grid
@@ -1030,6 +1031,7 @@ namespace TankRig.FX
 
         void Update()
         {
+            if (Application.isPlaying && p.sceneWind) p.wind = FxWind.At(transform.position);
             if (Application.isPlaying && autoAdvance && Active) Advance(UnityEngine.Time.deltaTime);
         }
     }

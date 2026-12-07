@@ -1,0 +1,14 @@
+{
+    "name": "TankRig.Cinematics.Editor",
+    "rootNamespace": "TankRig.Cinematics.Editor",
+    "references": [
+        "TankRig.Runtime",
+        "TankRig.Cinematics",
+        "Unity.Timeline",
+        "Unity.Timeline.Editor",
+        "Unity.RenderPipelines.Core.Runtime",
+        "Unity.RenderPipelines.HighDefinition.Runtime"
+    ],
+    "includePlatforms": [ "Editor" ],
+    "autoReferenced": true
+}

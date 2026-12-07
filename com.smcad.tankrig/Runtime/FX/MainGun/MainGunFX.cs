@@ -77,6 +77,7 @@ namespace TankRig.FX
         [Header("Scene")]
         public Light sun;
         public Color ambient = new Color(0.55f, 0.65f, 0.85f) * 6000f;
+        [Tooltip("シーンの風（TankRigWind / WindZone / 既定のそよ風、突風あり）に毎フレーム従う。オフ = 下の wind のまま")] public bool sceneWind = true;
         public Vector3 wind = new Vector3(1.5f, 0f, 2.5f);
         public bool autoAdvance = true;
 
@@ -791,14 +792,17 @@ namespace TankRig.FX
                 if (q.delay > 0f) { q.delay -= dt; puffs[i] = q; continue; }
                 q.age += dt;
                 if (q.age >= q.life) { puffs.RemoveAt(i); continue; }
-                if (q.windK > 0f) q.vel += (wind * q.windK + Vector3.up * q.rise - q.vel) * (1f - Mathf.Exp(-Mathf.Max(q.drag, 0.3f) * dt));
+                if (q.windK > 0f) q.vel += (wind * (q.windK * (q.slice >= 0 ? FlashAtlas.FootShare(q.p) : 1f)) + Vector3.up * q.rise - q.vel) * (1f - Mathf.Exp(-Mathf.Max(q.drag, 0.3f) * dt));   // (a baked cloud: its foot; the wind bends its top - Shear)
                 else if (q.drag > 0f) q.vel *= Mathf.Exp(-q.drag * dt);
                 q.p.pos += q.vel * dt;
+                if (q.slice >= 0) FlashAtlas.Shear(ref q.p, q.vel, wind, q.windK, q.age, dt);
                 q.p.age01 = q.age / q.life;
                 if (q.p.type == (float)GunFlashFX.PType.BoreJet && q.vel.sqrMagnitude > 1e-4f) q.p.axis = -q.vel.normalized;
                 if (q.slice >= 0)
                 {
-                    q.p.length = at.FrameAt(q.slice, q.bake0 + q.age * q.rate);
+                    float bt = q.bake0 + q.age * q.rate, bEnd = at.timing[q.slice].y;
+                    if (bt > bEnd) q.p.width *= 1f + FlashAtlas.LingerGrowth(bEnd, q.rate, (bt - bEnd) / Mathf.Max(q.rate, 0.05f)) * dt;   // (held on its last frame: still spreading)
+                    q.p.length = at.FrameAt(q.slice, bt);
                     float fin = q.fadeIn > 0f ? Mathf.Clamp01(q.age / q.fadeIn) : 1f, fout = q.fadeOut > 0f ? Mathf.Clamp01((q.life - q.age) / q.fadeOut) : 1f;
                     // fading in: the opacity; going: dissolved by the shader (age01 = how far: thin parts first, in patches)
                     q.p.intensity = q.opacity * fin * fin * (3f - 2f * fin);
@@ -857,6 +861,7 @@ namespace TankRig.FX
 
         void Update()
         {
+            if (Application.isPlaying && sceneWind) wind = FxWind.At(transform.position);
             if (Application.isPlaying && autoAdvance) Tick(Time.deltaTime);
         }
     }

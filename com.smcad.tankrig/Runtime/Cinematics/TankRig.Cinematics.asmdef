@@ -1,0 +1,12 @@
+{
+    "name": "TankRig.Cinematics",
+    "rootNamespace": "TankRig.Cinematics",
+    "references": [
+        "TankRig.Runtime",
+        "Unity.Timeline",
+        "Unity.InputSystem",
+        "Unity.RenderPipelines.Core.Runtime",
+        "Unity.RenderPipelines.HighDefinition.Runtime"
+    ],
+    "autoReferenced": true
+}

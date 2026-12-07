@@ -48,6 +48,7 @@ namespace TankRig.FX
         [Header("Scene")]
         public Light sun;
         public Color ambient = new Color(0.55f, 0.65f, 0.85f) * 6000f;
+        [Tooltip("シーンの風（TankRigWind / WindZone / 既定のそよ風、突風あり）に毎フレーム従う。オフ = 下の wind のまま")] public bool sceneWind = true;
         public Vector3 wind = new Vector3(1.5f, 0f, 2.5f);
         public bool autoAdvance = true;
 
@@ -84,7 +85,8 @@ namespace TankRig.FX
         public void Setup()
         {
             var root = tank ? tank : transform;
-            if (tracks == null || tracks.Length == 0)
+            // none set, or one was replaced (the builder places new tracks): find them again
+            if (tracks == null || tracks.Length == 0 || System.Array.Exists(tracks, t => !t))
             {
                 var all = root.GetComponentsInChildren<Transform>(true);
                 var l = System.Array.Find(all, t => t.name == "Track_L");
@@ -340,6 +342,6 @@ namespace TankRig.FX
 
         public string Stats() => $"dust: speed {vel.magnitude:F1} m/s, yaw {yawRate:F0} deg/s, {parts.Count} puffs, {mud.Count} mud streaks, {clods.Count} clods, colour {dustColor}, ground factor {groundFactor:F2}, ground {lookName}";
 
-        void Update() { if (Application.isPlaying && autoAdvance) Tick(Time.deltaTime); }
+        void Update() { if (Application.isPlaying && sceneWind) wind = FxWind.At(transform.position); if (Application.isPlaying && autoAdvance) Tick(Time.deltaTime); }
     }
 }

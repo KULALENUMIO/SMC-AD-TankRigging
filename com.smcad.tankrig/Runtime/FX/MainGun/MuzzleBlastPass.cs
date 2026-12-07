@@ -12,6 +12,20 @@ using UnityEngine.Rendering.HighDefinition;
 
 namespace TankRig.FX
 {
+    /// <summary>A gas volume BlastRaymarch draws (the main gun's blast, a burst's smoke): everything it needs is in Props.</summary>
+    public interface IBlastVolume
+    {
+        bool Drawable { get; }
+        Vector3 AnchorPos { get; }
+        MaterialPropertyBlock Props { get; }
+    }
+
+    /// <summary>Volumes other than the main gun's shots (they add and remove themselves).</summary>
+    public static class BlastVolumes
+    {
+        public static readonly List<IBlastVolume> Live = new List<IBlastVolume>();
+    }
+
     [System.Serializable]
     public class MuzzleBlastPass : CustomPass
     {
@@ -26,7 +40,7 @@ namespace TankRig.FX
         RTHandle half, halfDist, halfDepth;
         class CamState { public RTHandle a, b; public Matrix4x4 prevVP; public int frame; public bool valid; }
         readonly Dictionary<Camera, CamState> cams = new Dictionary<Camera, CamState>();
-        readonly List<MuzzleBlastSim> shots = new List<MuzzleBlastSim>();
+        readonly List<IBlastVolume> shots = new List<IBlastVolume>();
 
         static readonly int HalfId = Shader.PropertyToID("_MB_Half"), HalfDistId = Shader.PropertyToID("_MB_HalfDist"),
             HistId = Shader.PropertyToID("_MB_Hist"), PrevVPId = Shader.PropertyToID("_MB_PrevVP"),
@@ -53,8 +67,11 @@ namespace TankRig.FX
             // every shot with something to draw, far ones first (each composites over the ones behind it)
             shots.Clear();
             foreach (var sim in MuzzleBlastSim.Live) if (sim && sim.Drawable) shots.Add(sim);
+            foreach (var vol in BlastVolumes.Live) if (vol is Object o && o && vol.Drawable) shots.Add(vol);
             Vector3 cp = cam.transform.position;
-            shots.Sort((a, b) => (b.AnchorPos - cp).sqrMagnitude.CompareTo((a.AnchorPos - cp).sqrMagnitude));
+            // (a fire's flames are drawn under everything else: an explosion's cloud over the same wreck hides them)
+            float Key(IBlastVolume v) => (v.AnchorPos - cp).sqrMagnitude + (v is FireVolume ? 1e7f : 0f);
+            shots.Sort((a, b) => Key(b).CompareTo(Key(a)));
             if (!cams.TryGetValue(cam, out var st))
             {
                 st = new CamState { a = Half(GraphicsFormat.R16G16B16A16_SFloat, "MB_HistA"), b = Half(GraphicsFormat.R16G16B16A16_SFloat, "MB_HistB") };

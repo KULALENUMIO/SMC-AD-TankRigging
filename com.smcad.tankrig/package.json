@@ -1,12 +1,13 @@
 {
   "name": "com.smcad.tankrig",
-  "version": "0.10.0-alpha",
+  "version": "0.11.0-alpha",
   "displayName": "SMC-AD Tank Rigging for Unity",
-  "description": "[Alpha / experimental] Companion to SMC-AD: turns a tank model imported with SMC-AD into a drivable tank. A builder window to pick hull / turret / gun mount / barrel, place mirrored tracks and effect points with the mouse, and rig it in one click. Hull-only Rigidbody physics with torsion-bar suspension, rendered tracks that follow the terrain, War Thunder style WASD + mouse controls, gun recoil, rounds that really fly (muzzle velocity, drag, gravity) with fire control, muzzle / machine gun / exhaust effects, tracers, shells in flight and impacts / explosions, and lights (HDRP only: particle Shader Graph, lights in physical units). Comes with 6- and 7-wheel running gear and five track link designs.",
+  "description": "[Alpha / experimental] Companion to SMC-AD: turns a tank model imported with SMC-AD into a drivable tank. A builder window to pick hull / turret / gun mount / barrel, place mirrored tracks and effect points with the mouse, and rig it in one click. Hull-only Rigidbody physics with torsion-bar suspension, rendered tracks that follow the terrain, War Thunder style WASD + mouse controls, gun recoil, rounds that really fly (muzzle velocity, drag, gravity) with fire control, muzzle / machine gun / exhaust effects, tracers, shells in flight and impacts / explosions, and lights (HDRP only: particle Shader Graph, lights in physical units). Knock-out effects (burning wrecks, turret toss), a Timeline cinematics workflow (takes, shots, frame-exact rendering), and save / export / import of rigged tanks (.smctank). Comes with 5-, 6- and 7-wheel running gear and five track link designs.",
   "unity": "6000.3",
   "dependencies": {
     "com.unity.inputsystem": "1.7.0",
-    "com.unity.render-pipelines.high-definition": "17.3.0"
+    "com.unity.render-pipelines.high-definition": "17.3.0",
+    "com.unity.timeline": "1.8.7"
   },
   "keywords": [
     "tank",

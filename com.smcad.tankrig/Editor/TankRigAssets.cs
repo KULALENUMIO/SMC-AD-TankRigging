@@ -22,12 +22,25 @@ namespace TankRig.Editor
             return Path.GetFullPath(Path.Combine(pi.resolvedPath, "Tracks~"));
         }
 
-        /// <summary>Copies the bundled track models into the project the first time they are needed.</summary>
+        /// <summary>
+        /// Copies the bundled track models into the project the first time they are needed — and again when the package
+        /// ships a model the project does not have yet (e.g. the 5-wheel set added in 0.11).
+        /// </summary>
         public static bool EnsureDefaultTracks()
         {
-            if (LoadTrack("TankTrack_6W") && LoadTrack("TankTrack_Link")) return true;
+            bool all = LoadTrack("TankTrack_Link");
+            foreach (var (file, _) in BuiltInWheelSets) all &= LoadTrack(file);
+            if (all) return true;
             return ImportTracks(DefaultSourceFolder()) > 0;
         }
+
+        /// <summary>Road-wheel sets that come with the plugin (per side; 1.0 between road wheels, end wheels at ±N/2).</summary>
+        public static readonly (string file, string label)[] BuiltInWheelSets =
+        {
+            ("TankTrack_5W", "5 輪"),
+            ("TankTrack_6W", "6 輪"),
+            ("TankTrack_7W", "7 輪"),
+        };
 
         /// <summary>Copies every FBX of <paramref name="sourceFolder"/> into Assets/TankRig/Tracks and prepares them.</summary>
         public static int ImportTracks(string sourceFolder)

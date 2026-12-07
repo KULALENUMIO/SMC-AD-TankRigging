@@ -25,6 +25,18 @@ namespace TankRig.Editor
             return f != null && f.GetValue(c) is T v ? v : fallback;
         }
 
+        /// <summary>The gun's flame and smoke as set in the builder (④ ポイント) onto the wreck's settings (at 「戦車を完成させる」,
+        /// and whenever they are changed in the window on a finished tank - the wreck reads them each frame, so they show at once).</summary>
+        public static void ApplyGunFire(TankRigSetup s, TankWreck w)
+        {
+            w.gunFire = s.gunFire;
+            w.gunFireDelay = s.gunFireDelay;
+            w.gunFlameTime = s.gunFlameTime;
+            w.gunFlameLength = s.gunFlameLength;
+            w.gunFlameWidth = s.gunFlameWidth;
+            w.gunSmokeWidth = s.gunSmokeWidth;
+        }
+
         public static bool HasJoint(Transform t) => FindComponent(t, "SMJoint") != null;
 
         /// <summary>
@@ -693,6 +705,13 @@ namespace TankRig.Editor
             c.impactSparks = sparks;
             c.headlightLights = c.headlights.Select(TankFxFactory.CreateHeadlight).ToArray();
             c.rearLightLights = c.rearLights.Select(TankFxFactory.CreateRearLight).ToArray();
+
+            // knocked out: the wreck's effects, with the openings placed in ④ (TankWreck.Kill)
+            if (!root.TryGetComponent<TankWreck>(out var wreck)) wreck = Undo.AddComponent<TankWreck>(root.gameObject);
+            Undo.RecordObject(wreck, "戦車の完成");
+            wreck.tank = c;
+            wreck.openings = (s.openings ?? new List<TankOpening>()).Where(o => o != null).Select(o => o.Clone()).ToList();
+            ApplyGunFire(s, wreck);
 
             if (s.realisticEffects) TankRigFxSetup.AddTo(c);
             else if (root.TryGetComponent<TankRig.FX.TankFx>(out var realFx)) { Undo.RecordObject(realFx, "戦車の完成"); realFx.enabled = false; }

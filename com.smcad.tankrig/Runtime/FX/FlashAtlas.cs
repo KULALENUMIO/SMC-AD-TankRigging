@@ -9,7 +9,40 @@ namespace TankRig.FX
 {
     public class FlashAtlas
     {
-        public const int MaxSlices = 16;
+        public const int MaxSlices = 32;
+
+        /// <summary>How much of the wind a young baked cloud's foot takes (the rest goes into Shear). A card carried whole by
+        /// the wind slid off the place it rose from like a cut-out.</summary>
+        public const float WindFoot = 0.25f;
+
+        /// <summary>The share of the wind a baked cloud's foot (the card's centre) takes now: little while the cloud is
+        /// upright, all of it once the wind has bent it as far as it goes (by then the whole cloud is carried off).
+        /// Smooth, so the top never slows down when the bending stops - a hard stop there made the top lose its speed at once.</summary>
+        public static float FootShare(in GunFlashFX.Particle p)
+        {
+            float x = Mathf.Clamp01(p.vel.magnitude / Mathf.Max(p.width, 0.01f));
+            return Mathf.Lerp(WindFoot, 1f, x * x * (3f - 2f * x));
+        }
+
+        /// <summary>The wind shearing a baked cloud (kept in the particle's vel, which a card does not otherwise use): the
+        /// top goes with the wind (coming on over 1.2 s: young, dense and still pushing out, it barely bends), the foot
+        /// (footVel: the card's own velocity) lags, and the difference bends the card. The shader moves each corner by it
+        /// times its height in the card (top 1, foot 0).</summary>
+        public static void Shear(ref GunFlashFX.Particle p, Vector3 footVel, Vector3 wind, float windK, float age, float dt)
+        {
+            float sp = wind.magnitude;
+            if (windK <= 0f || sp < 1e-3f) return;
+            Vector3 wd = wind / sp;
+            float r = Mathf.Clamp01(age / 1.2f); r = r * r * (3f - 2f * r);
+            float top = sp * windK * r, foot = Vector3.Dot(footVel, wd);
+            float s = Mathf.Max(0f, p.vel.magnitude + (top - foot) * dt);
+            p.vel = wd * s;   // (it follows the wind's turns)
+        }
+
+        /// <summary>A baked cloud held on its last frame (lingering): its relative growth per second, carrying on from how the
+        /// bake was still growing there and slowing (a held frame stopped the cloud's spreading at once).</summary>
+        public static float LingerGrowth(float bakeEnd, float rate, float heldFor) =>
+            0.3f * rate / Mathf.Max(bakeEnd, 0.3f) / (1f + 0.4f * heldFor);
         public Texture2DArray A, B;
         /// <summary>Optional, any size: rg motion of each frame to the next (card uv, 0.5 = none, +-FlowRange). With it the
         /// shader slides the two frames it blends along the motion (flow-blended flipbook) instead of cross-fading.</summary>
@@ -25,6 +58,30 @@ namespace TankRig.FX
         public readonly Vector4[] light = new Vector4[MaxSlices];    // normal softness (wrap), translucency, sphere power, max opacity
         public readonly Vector4[] scatter = new Vector4[MaxSlices];  // HG g, sun self-shadow, rim strength, ambient self-shadow
         public readonly Vector4[] look = new Vector4[MaxSlices];     // direction-ambient min, thin fade, rim opacity, temperature power
+        /// <summary>A feathered outline: x the mip of the blurred cloud drawn round and into the sharp baked one, y how much
+        /// (0 = the baked outline as it is), z how much world noise breaks the haze up (so it is not an even halo), w how many
+        /// mips more the blur gets by the end of the card's life (the haze widens as it fades).</summary>
+        public readonly Vector4[] edge = new Vector4[MaxSlices];
+
+        /// <summary>How much the dust and smoke thrown up by HE and HEAT bursts fade into the air at their outline (0 = the
+        /// baked outline, 1 = the default haze). The simulated clouds end in a sharp, lumpy outline against the sky; real
+        /// dust thins out into the air over a fair part of its width.</summary>
+        public static float BurstFeather = 1f;
+
+        /// <summary>How much wider the haze gets as the burst's dust fades (x the slice's own growth; 0 = the same
+        /// feather all its life). It starts as <see cref="BurstFeather"/> and ends as a shapeless haze.</summary>
+        public static float BurstFeatherGrow = 1f;
+
+        /// <summary>Sets <see cref="edge"/> for the burst slices by name (HE: burst dust / smoke, HEAT: soot burst; also their top views).</summary>
+        public void FeatherBursts()
+        {
+            for (int i = 0; i < names.Length && i < MaxSlices; i++)
+            {
+                string n = names[i] ?? "";
+                bool burst = n.StartsWith("burst dust") || n.StartsWith("burst smoke") || n.StartsWith("soot burst");
+                edge[i] = burst ? new Vector4(3f, 1f, 0.8f, 2f) : Vector4.zero;
+            }
+        }
         /// <summary>Baked slices (CPU only): shot time of the first / last frame (s), the frame curve's power
         /// (frame k at t0 + (t1 - t0) (k / (n-1))^pow), and the card's half width (m).</summary>
         public readonly Vector4[] timing = new Vector4[MaxSlices];

@@ -162,6 +162,7 @@ namespace TankRig
                 if (dirty) { dirty = false; Rebuild(); }
                 return;
             }
+            if (posePlayback) return;   // a take player sets the pose (ApplyPose)
             float dt = Time.deltaTime;
             if (dt <= 0f) return;
             if (suspension)
@@ -687,6 +688,13 @@ namespace TankRig
 
         void RotateWheels(float distanceLocal)
         {
+            beltDistance += distanceLocal;
+            SpinWheels(distanceLocal, false);
+        }
+
+        /// <summary>Turns the wheels by <paramref name="distance"/> of belt travel, or (absolute) to where <paramref name="distance"/> in total puts them.</summary>
+        void SpinWheels(float distance, bool absolute)
+        {
             // rolling forward: angular velocity = v / r about (up x forward)
             Vector3 axis = Vector3.Cross(upLocal.normalized, forwardLocal.normalized);
             if (wheelAngles == null || wheelAngles.Length != wheels.Count) wheelAngles = new float[wheels.Count];
@@ -696,12 +704,53 @@ namespace TankRig
                 if (w == null || w.transform == null || w.radius <= 1e-4f) continue;
                 // return rollers touch the top run, which moves the other way
                 float sign = w.role == WheelRole.Return ? -1f : 1f;
-                wheelAngles[i] = Mathf.Repeat(wheelAngles[i] + sign * distanceLocal / w.radius * Mathf.Rad2Deg, 360f);
+                float turn = sign * distance / w.radius * Mathf.Rad2Deg;
+                wheelAngles[i] = Mathf.Repeat(absolute ? turn : wheelAngles[i] + turn, 360f);
                 Vector3 axisParent = w.transform.parent == transform
                     ? axis
                     : w.transform.parent.InverseTransformDirection(transform.TransformDirection(axis));
                 w.transform.localRotation = Quaternion.AngleAxis(wheelAngles[i], axisParent) * w.restRotation;
             }
+        }
+
+        // ------------------------------------------------------------------ pose playback (cinematics)
+
+        /// <summary>Set by a take player (TankRig.Cinematics): the track stops simulating and only shows the poses
+        /// handed to <see cref="ApplyPose"/>. Not saved.</summary>
+        [System.NonSerialized] public bool posePlayback;
+        float beltDistance;
+
+        /// <summary>How far the belt has run in total (local units, not wrapped; + = the tank went forward). The wheels' spin follows it.</summary>
+        public float BeltDistance => beltDistance;
+
+        /// <summary>Copies the torsion-arm angle of every wheel (radians; 0 for wheels without an arm) into <paramref name="into"/> (length <see cref="ArmCount"/>).</summary>
+        public void GetArmAngles(float[] into)
+        {
+            for (int i = 0; i < arms.Length && i < into.Length; i++) into[i] = arms[i].active ? arms[i].angle : 0f;
+        }
+
+        /// <summary>
+        /// Shows a recorded pose: torsion-arm angles (radians, as <see cref="GetArmAngles"/>), where the links are on the belt
+        /// (<see cref="BeltTravel"/>) and how far the belt has run in total (<see cref="BeltDistance"/>, spins the wheels).
+        /// Works in edit mode too (Timeline scrubbing).
+        /// </summary>
+        public void ApplyPose(float[] armAngles, float beltOffset, float totalDistance)
+        {
+            if (arms.Length != wheels.Count) Rebuild();
+            if (armAngles != null)
+                for (int i = 0; i < arms.Length && i < armAngles.Length; i++)
+                {
+                    if (!arms[i].active) continue;
+                    var a = arms[i];
+                    a.angle = a.target = a.prevTarget = Mathf.Clamp(armAngles[i], a.aMin, a.aMax);
+                    arms[i] = a;
+                }
+            ApplyWheelPositions();
+            BuildPath();
+            if (length > 0f) offset = Mathf.Repeat(beltOffset, length);
+            beltDistance = totalDistance;
+            SpinWheels(totalDistance, true);
+            Layout();
         }
 
         // ------------------------------------------------------------------ queries for the builder / gizmos

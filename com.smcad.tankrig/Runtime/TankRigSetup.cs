@@ -56,6 +56,17 @@ namespace TankRig
         public List<TankMachineGun> machineGuns = new List<TankMachineGun>();
         public List<TankSecondaryTurret> secondaryTurrets = new List<TankSecondaryTurret>();
 
+        [Header("撃破の演出（火の出る所）")]
+        [Tooltip("キューポラ・ハッチ・ブローオフパネル・エンジングリル（④ ポイントで置く）。「戦車を完成させる」で Tank Wreck に渡す")] public List<TankOpening> openings = new List<TankOpening>();
+
+        [Header("撃破の演出（砲身の炎と煙）")]
+        [Tooltip("2・3 で砲口から煙と炎を出す（④ ポイントで設定。「戦車を完成させる」で Tank Wreck に渡す。完成済みなら変えたときにすぐ渡す）")] public bool gunFire = true;
+        [Tooltip("秒: 2 小規模火災で、砲口から炎が噴き出すまで（この間の乱数）")] public Vector2 gunFireDelay = new Vector2(15f, 35f);
+        [Tooltip("秒: 砲口から炎が噴き出している長さ（目安）")] public float gunFlameTime = 12f;
+        [Tooltip("m: 砲口から噴き出す炎の長さ（7 m の車体で）")] public float gunFlameLength = 8f;
+        [Tooltip("m: 砲口から噴き出す炎の芯の太さ（7 m の車体で）")] public float gunFlameWidth = 0.6f;
+        [Tooltip("砲口から出る煙の太さの倍率")] [Range(0.2f, 3f)] public float gunSmokeWidth = 1f;
+
         [Header("スナップ")]
         [Tooltip("Scrap Mechanic のブロック 1 個の大きさ（m）")] public float blockSize = 0.25f;
 

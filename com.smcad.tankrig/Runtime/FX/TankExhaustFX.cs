@@ -41,6 +41,7 @@ namespace TankRig.FX
         [Header("Scene")]
         public Light sun;
         public Color ambient = new Color(0.55f, 0.65f, 0.85f) * 6000f;
+        [Tooltip("シーンの風（TankRigWind / WindZone / 既定のそよ風、突風あり）に毎フレーム従う。オフ = 下の wind のまま")] public bool sceneWind = true;
         public Vector3 wind = new Vector3(1.5f, 0f, 2.5f);
         public bool autoAdvance = true;
 
@@ -151,6 +152,6 @@ namespace TankRig.FX
 
         public int CopyVisible(List<GunFlashFX.Particle> dst) { dst.AddRange(parts); return parts.Count; }
 
-        void Update() { if (Application.isPlaying && autoAdvance) Tick(Time.deltaTime); }
+        void Update() { if (Application.isPlaying && sceneWind) wind = FxWind.At(transform.position); if (Application.isPlaying && autoAdvance) Tick(Time.deltaTime); }
     }
 }

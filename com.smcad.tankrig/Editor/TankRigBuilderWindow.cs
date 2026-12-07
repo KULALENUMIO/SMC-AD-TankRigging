@@ -19,7 +19,7 @@ namespace TankRig.Editor
             w.Show();
         }
 
-        enum TargetKind { None, Track, Point, MachineGun, SecondaryMuzzle }
+        enum TargetKind { None, Track, Point, MachineGun, SecondaryMuzzle, Opening }
 
         /// <summary>What the scene view handles edit (or what a click places).</summary>
         struct Target
@@ -67,6 +67,7 @@ namespace TankRig.Editor
             Selection.selectionChanged -= OnSelectionChanged;
             EditorApplication.playModeStateChanged -= OnPlayModeChanged;
             placing = null;
+            CancelMove();
             TankRigBrightView.Restore();
             ResetPreview();
             SetView(ViewMode.Free);
@@ -99,6 +100,7 @@ namespace TankRig.Editor
                 case TargetKind.Point: page = Page.Points; pointSel = t.point; break;
                 case TargetKind.MachineGun: page = Page.Weapons; weaponTab = 0; mgSel = t.index; break;
                 case TargetKind.SecondaryMuzzle: page = Page.Weapons; weaponTab = 1; stSel = t.index; break;
+                case TargetKind.Opening: page = Page.Points; if (t.index >= 0) openingSel = t.index; break;
             }
             Repaint();
             SceneView.RepaintAll();
@@ -150,6 +152,7 @@ namespace TankRig.Editor
                     EditorGUILayout.HelpBox("SMC-AD などで取り込んだ戦車に履帯を組み合わせ、WASD とマウスで操縦できる戦車にします。", MessageType.None);
                     DrawStart();
                     EditorGUILayout.Space(12f);
+                    DrawLibraryStart();
                     EditorGUILayout.EndScrollView();
                 }
                 else
@@ -359,21 +362,27 @@ namespace TankRig.Editor
             status = n > 0 ? $"履帯の FBX を {n} 個取り込みました（{TankRigAssets.TrackFolder}）。" : "FBX が見つかりませんでした: " + src;
         }
 
-        /// <summary>Wheel set: 6 or 7 road wheels (or another FBX given below).</summary>
+        /// <summary>Wheel set: 5, 6 or 7 road wheels per side (or another FBX given below).</summary>
         void DrawWheelSet()
         {
-            var six = TankRigAssets.LoadTrack("TankTrack_6W");
-            var seven = TankRigAssets.LoadTrack("TankTrack_7W");
-            var options = new List<string> { "6 輪", "7 輪" };
-            int cur = setup.trackAsset && setup.trackAsset == six ? 0 : setup.trackAsset && setup.trackAsset == seven ? 1 : -1;
+            var sets = TankRigAssets.BuiltInWheelSets;
+            var options = new List<string>();
+            int cur = -1;
+            for (int i = 0; i < sets.Length; i++)
+            {
+                options.Add(sets[i].label);
+                if (setup.trackAsset && setup.trackAsset == TankRigAssets.LoadTrack(sets[i].file)) cur = i;
+            }
             if (cur < 0)
             {
                 options.Add(setup.trackAsset ? "その他: " + setup.trackAsset.name : "（未指定）");
-                cur = 2;
+                cur = sets.Length;
             }
-            int n = EditorGUILayout.Popup(new GUIContent("転輪", "転輪の数。自作の FBX は「FBX の指定・取り込み」から"), cur, options.ToArray());
-            if (n == cur || n > 1) return;
-            var asset = n == 0 ? six : seven;
+            int n = EditorGUILayout.Popup(new GUIContent("転輪", "片側の転輪の数。自作の FBX は「FBX の指定・取り込み」から"), cur, options.ToArray());
+            if (n == cur || n >= sets.Length) return;
+            var asset = TankRigAssets.LoadTrack(sets[n].file);
+            bool imported = false;
+            if (!asset && TankRigAssets.EnsureDefaultTracks()) { asset = TankRigAssets.LoadTrack(sets[n].file); imported = true; }   // shipped after this project imported the tracks
             if (!asset)
             {
                 status = "その転輪の FBX が取り込まれていません。「FBX の指定・取り込み」の「同梱の履帯を取り込む」を押してください。";
@@ -383,6 +392,7 @@ namespace TankRig.Editor
             setup.trackAsset = asset;
             if (!setup.linkAsset) setup.linkAsset = TankRigAssets.LoadTrack("TankTrack_Link");
             if (setup.trackLeft) TankRigBuilder.PlaceTracks(setup, false);
+            if (imported) GUIUtility.ExitGUI();   // assets were imported mid-GUI: start the frame again
         }
 
         /// <summary>Track link design (all share the same pitch / width, so they can be swapped at any time).</summary>
@@ -599,7 +609,7 @@ namespace TankRig.Editor
 
         void DrawPoints()
         {
-            EditorGUILayout.HelpBox("ポイントを選んで「クリックで配置」を押し、シーンビューで戦車の表面をクリックします。置いた後は矢印で移動、回転ツール（E）で向きを変えられます。機銃は「⑤ 武装」にあります。", MessageType.None);
+            EditorGUILayout.HelpBox("ポイントを選んで「クリックで配置」を押し、シーンビューで戦車の表面をクリックします。置いた後は「選ぶ」（またはシーンの丸をクリック）で、XYZ の矢印で移動、回転ツール（E）で向きを変えられます。Blender のように G で移動・R で回転（続けて X / Y / Z で軸、数字で値）もでき、下の欄に数値でも入れられます。機銃は「⑤ 武装」にあります。", MessageType.None);
             var kinds = TankRigBuilder.AllPoints;
             var labels = new string[kinds.Length];
             int cur = 0;
@@ -622,6 +632,7 @@ namespace TankRig.Editor
                 EditorGUILayout.PrefixLabel(" ");
                 PlaceButtons(Target.Point(k), t);
             }
+            if (t) TransformFields(Target.Point(k));
             if (k == TankRigBuilder.PointKind.Sight)
             {
                 var kindLabels = new[] { new GUIContent("ディスプレイ式（射撃画面）"), new GUIContent("直接照準式（光学照準器）") };
@@ -645,6 +656,7 @@ namespace TankRig.Editor
                 TankRigBuilder.AutoPlacePoints(setup, true);
                 SceneView.RepaintAll();
             }
+            DrawOpenings();
         }
 
         /// <summary>「クリックで配置」 and 「選ぶ」 for one target.</summary>
@@ -798,6 +810,7 @@ namespace TankRig.Editor
                         EditorApplication.isPlaying = true;
                     }
             }
+            DrawLibraryRow();
             string opts = setupCamera ? "カメラを設定" : "カメラはそのまま";
             finishOptions = EditorGUILayout.Foldout(finishOptions, "完成時のオプション（" + opts + "）", true);
             if (finishOptions)
@@ -825,6 +838,7 @@ namespace TankRig.Editor
         void OnSceneGUI(SceneView sv)
         {
             if (!setup || EditorApplication.isPlaying) return;
+            MoveSceneGUI(sv);   // G / R (Blender-style) move of the selected point
             var root = setup.transform;
             float size = HandleUtility.GetHandleSize(root.position);
             if (view != ViewMode.Free) DrawGrid(sv);
@@ -935,6 +949,9 @@ namespace TankRig.Editor
                 if (st.muzzle) PointHandle(Target.Secondary(i), st.muzzle, st.name + "の砲口", SecondaryColor, null, null);
             }
 
+            // where a wreck's fire comes out (cupolas, hatches, blow-off panels, grilles)
+            DrawOpeningHandles();
+
             if (placing.HasValue) { TankRigBrightView.Apply(); HandlePlacing(sv); }
             else TankRigBrightView.Restore();
         }
@@ -947,6 +964,7 @@ namespace TankRig.Editor
             Handles.color = color;
             Handles.DrawLine(t.position, t.position + t.forward * hs * 0.9f, 2f);
             Handles.Label(t.position + root.up * hs * 0.25f, label);
+            if (Moving(t)) return;   // being moved with G / R
             if (!focus.Is(target))
             {
                 Handles.color = color;
@@ -1014,6 +1032,14 @@ namespace TankRig.Editor
                 if (MeshRaycast.Raycast(ray, filters, out var hit))
                 {
                     var target = placing.Value;
+                    if (target.kind == TargetKind.Opening)
+                    {
+                        placing = null;
+                        PlaceOpening(target.index, hit);
+                        Repaint();
+                        e.Use();
+                        return;
+                    }
                     Vector3 p = hit.point + hit.normal * 0.03f;
                     if (SnapStep > 0f) p = TankRigBuilder.Snap(setup, p, SnapStep);
                     switch (target.kind)
@@ -1038,6 +1064,8 @@ namespace TankRig.Editor
                 case TargetKind.Point: return TankRigBuilder.Label(t.point);
                 case TargetKind.MachineGun:
                     return setup.machineGuns != null && t.index < setup.machineGuns.Count ? setup.machineGuns[t.index].name : "機銃";
+                case TargetKind.Opening:
+                    return t.index < 0 ? TankOpening.Label((TankOpening.Kind)(-1 - t.index)) : t.index < Openings.Count ? OpeningName(t.index) : "火の出る所";
                 case TargetKind.SecondaryMuzzle:
                     return (setup.secondaryTurrets != null && t.index < setup.secondaryTurrets.Count ? setup.secondaryTurrets[t.index].name : "副砲塔") + "の砲口";
                 default: return "履帯";

@@ -178,6 +178,7 @@ namespace TankRig.FX
         [Header("Scene")]
         public Light sun;
         public Color ambient = new Color(0.55f, 0.65f, 0.85f) * 6000f;
+        [Tooltip("シーンの風（TankRigWind / WindZone / 既定のそよ風、突風あり）に毎フレーム従う。オフ = 下の wind のまま")] public bool sceneWind = true;
         public Vector3 wind = new Vector3(1.5f, 0f, 2.5f);
         [Header("Fire (play mode / tests)")]
         [Tooltip("rounds per minute while firing")] public float rpm = 300f;
@@ -185,7 +186,7 @@ namespace TankRig.FX
         public bool autoAdvance = true;
 
         // ---- particles (shared layout with GunFlash.shader)
-        public enum PType { Core = 0, Cone = 1, Jet = 2, Disc = 3, Fire = 4, Smoke = 5, Spark = 6, Exhaust = 7, Dust = 8, Grain = 9, Sprite = 10, Mud = 11, BoreJet = 12, Tracer = 13, Shell = 14, ShellHaze = 15, Shock = 16 }
+        public enum PType { Core = 0, Cone = 1, Jet = 2, Disc = 3, Fire = 4, Smoke = 5, Spark = 6, Exhaust = 7, Dust = 8, Grain = 9, Sprite = 10, Mud = 11, BoreJet = 12, Tracer = 13, Shell = 14, ShellHaze = 15, Shock = 16, Flame = 17, Trail = 18 }
         public struct Particle
         {
             public Vector3 pos; public float type;
@@ -375,6 +376,7 @@ namespace TankRig.FX
 
         void Update()
         {
+            if (Application.isPlaying && sceneWind) wind = FxWind.At(transform.position);
             if (Application.isPlaying && autoAdvance) Tick(Time.deltaTime);
         }
     }

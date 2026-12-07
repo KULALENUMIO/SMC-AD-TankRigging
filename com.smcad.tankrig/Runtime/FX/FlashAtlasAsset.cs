@@ -32,6 +32,7 @@ namespace TankRig.FX
                 if (i < top.Length) at.top[i] = top[i];
                 if (end != null && i < end.Length) at.end[i] = end[i];
             }
+            at.FeatherBursts();
             return at;
         }
     }

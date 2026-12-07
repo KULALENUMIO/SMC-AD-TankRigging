@@ -314,11 +314,29 @@ namespace TankRig
                     input.fireSecondary = false;
                 }
             }
+            if (knockedOut) input = default;   // nobody drives or fires: the tracks brake, the turret stays where it is
             lastInput = input;
             if (!physics) Drive(input, dt);
-            Aim(dt);
-            Weapons(input, dt);
+            if (knockedOut) Droop(dt);
+            else
+            {
+                Aim(dt);
+                Weapons(input, dt);
+            }
             UpdateEffects(input, dt);
+        }
+
+        /// <summary>Knocked out (<see cref="TankWreck"/>): no input is read, the tracks brake, no weapon fires, the turret
+        /// stays put and the gun sinks slowly as its hydraulics bleed off (<see cref="gunDroopSpeed"/>). Not saved.</summary>
+        [System.NonSerialized] public bool knockedOut;
+        /// <summary>Degrees per second the gun sinks to its lowest elevation once knocked out (0: it stays).</summary>
+        [System.NonSerialized] public float gunDroopSpeed = 1.2f;
+
+        void Droop(float dt)
+        {
+            if (!gun || !gun.parent || gunDroopSpeed <= 0f) return;
+            gunAngle = Mathf.MoveTowards(gunAngle, minElevation, gunDroopSpeed * dt);
+            gun.localRotation = gunRest * Quaternion.AngleAxis(gunAngle * elevSign, gunAxisLocal);
         }
 
         void FixedUpdate()

@@ -53,6 +53,14 @@ namespace TankRig.Editor
             fx.AddParts();
             foreach (var comp in go.GetComponents<MonoBehaviour>())
                 if (comp is TankExhaustFX || comp is TankDustFX || comp is TankTrackSpillFX) Undo.RegisterCreatedObjectUndo(comp, "リアルなエフェクト");
+            // tracks placed again since the effects were added: point dust and spill at the new ones
+            foreach (var comp in go.GetComponents<MonoBehaviour>())
+            {
+                if (comp is TankDustFX d && d.tracks != null && System.Array.Exists(d.tracks, t => !t))
+                { Undo.RecordObject(d, "リアルなエフェクト"); d.tracks = new Transform[0]; d.Setup(); EditorUtility.SetDirty(d); }
+                if (comp is TankTrackSpillFX sp && sp.tracks != null && System.Array.Exists(sp.tracks, t => !t))
+                { Undo.RecordObject(sp, "リアルなエフェクト"); sp.tracks = new Transform[0]; sp.Setup(); EditorUtility.SetDirty(sp); }
+            }
             EnsurePassInScene(fx.flashMaterial);
             fx.Apply();
             EditorUtility.SetDirty(fx);

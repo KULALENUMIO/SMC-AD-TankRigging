@@ -48,13 +48,14 @@ namespace TankRig.FX
         const int FomSize = 256;
         static readonly RenderTargetIdentifier[] fomTargets = new RenderTargetIdentifier[2];
         readonly List<GunFlashFX.Particle> list = new List<GunFlashFX.Particle>();
+        readonly Vector4[] edgeK = new Vector4[FlashAtlas.MaxSlices];
         Vector3 camPos;
         System.Comparison<GunFlashFX.Particle> farToNear;
         static readonly int PartId = Shader.PropertyToID("_GF_Particles"), SunDirId = Shader.PropertyToID("_GF_SunDir"),
             SunLuxId = Shader.PropertyToID("_GF_SunLux"), AmbId = Shader.PropertyToID("_GF_Ambient"), ModeId = Shader.PropertyToID("_GF_Mode"),
             HalfId = Shader.PropertyToID("_GF_Half"), HalfDepthId = Shader.PropertyToID("_GF_HalfDepth"),
             AtlasAId = Shader.PropertyToID("_GF_AtlasA"), AtlasBId = Shader.PropertyToID("_GF_AtlasB"), GridId = Shader.PropertyToID("_GF_Grid"),
-            LightId = Shader.PropertyToID("_GF_Light"), ScatterId = Shader.PropertyToID("_GF_Scatter"), LookId = Shader.PropertyToID("_GF_Look"),
+            LightId = Shader.PropertyToID("_GF_Light"), ScatterId = Shader.PropertyToID("_GF_Scatter"), LookId = Shader.PropertyToID("_GF_Look"), EdgeId = Shader.PropertyToID("_GF_Edge"),
             Fom0Id = Shader.PropertyToID("_GF_Fom0"), Fom1Id = Shader.PropertyToID("_GF_Fom1"), FomOId = Shader.PropertyToID("_GF_FomO"),
             FomRId = Shader.PropertyToID("_GF_FomR"), FomUId = Shader.PropertyToID("_GF_FomU"), FomFId = Shader.PropertyToID("_GF_FomF"),
             FomKId = Shader.PropertyToID("_GF_FomK"), HazeId = Shader.PropertyToID("_GF_Haze"), SceneCopyId = Shader.PropertyToID("_GF_SceneCopy"),
@@ -135,6 +136,8 @@ namespace TankRig.FX
             cmd.SetGlobalVectorArray(LightId, at.light);
             cmd.SetGlobalVectorArray(ScatterId, at.scatter);
             cmd.SetGlobalVectorArray(LookId, at.look);
+            for (int s = 0; s < edgeK.Length; s++) edgeK[s] = new Vector4(at.edge[s].x, at.edge[s].y * Mathf.Max(0f, FlashAtlas.BurstFeather), at.edge[s].z, at.edge[s].w * Mathf.Max(0f, FlashAtlas.BurstFeatherGrow));
+            cmd.SetGlobalVectorArray(EdgeId, edgeK);
             int verts = list.Count * 6;
             // particle shadows: the opacity map from the sun, then the scene under it darkened
             bool shadows = particleShadows && Shadows(cmd, first.SunDir, verts);

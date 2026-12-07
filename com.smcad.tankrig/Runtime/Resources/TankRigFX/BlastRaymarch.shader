@@ -16,7 +16,7 @@ Shader "Hidden/TankRig/BlastRaymarch"
     Texture3D<float4> _MB_R;
     Texture3D<float2> _MB_L;
     Texture3D<float4> _MB_FL;
-    float4 _MB_Look3;   // x fire-light scatter, y sub-cell detail amplitude (m)
+    float4 _MB_Look3;   // x fire-light scatter, y sub-cell detail amplitude (m), z emission power, w soot albedo (0 = default)
     SamplerState mb_linear_clamp_sampler;
     float4x4 _MB_WorldToUVW, _MB_WorldToUVW2;
     Texture3D<float4> _MB_S2, _MB_R2;
@@ -32,6 +32,11 @@ Shader "Hidden/TankRig/BlastRaymarch"
     // empty-space skipping: per-grid bricks (8^3 cells, dilated by one) that hold visible gas
     Texture3D<float> _MB_OA, _MB_OB, _MB_OC, _MB_OD;
     float _MB_UseOcc;
+    float _MB_SootMass;
+    float4 _MB_FireSrc[8];   // fire sources over a fluid flame volume: xyz world, w how far from it its smoke turns into the column's
+    float4 _MB_FireFade;     // x how many, y the stretch the volume's smoke fades over (m), z how far that swings with noise (m)
+    float _MB_EdgeRag;    // m: > 0 the fade at the grid's faces is ragged by this much (FireVolume), 0 a plain ramp   // 1: the coarse grid's .w is the soot as an amount (FireVolume), not the share
+    float _MB_EdgeFade;   // m: the coarse grid's gas thins out this near its sides / top (0 = 3 m)
     // adaptive steps: x = optical depth per step in thin gas, y = longest step (x the grid's base step), z = 1 drops all
     // the detail noise (cost test only)
     float4 _MB_March;   // w = 1: detail noise from the tileable texture
@@ -188,13 +193,43 @@ Shader "Hidden/TankRig/BlastRaymarch"
                     float3 off = (N3(R0.xyz * 3.1 + R0.w * 7.0, nt) - 0.5) * 2.0 + (N3(R0.xyz * 7.3 + 11.0, nt) - 0.5) * 0.9 + (N3(R0.xyz * 15.1 + 23.0, nt) - 0.5) * 0.4;
                     S = MBTricubic(_MB_S, uA + off * _MB_Look3.y / (_MB_Res.xyz * _MB_Res.w), _MB_Res.xyz);
                 }
+                if (_MB_SootMass > 0.5) S.w = S.x > 1e-5 ? saturate(S.w / S.x) : 0.0;
                 if (_MB_Res2.z < 0.5)
                 {
                     // no open-air grid (real time): the gas thins out towards the coarse grid's sides, top and back so
                     // smoke drifting out of it fades instead of being cut off at a straight edge (never at the ground)
                     float3 sizeA = _MB_Res.xyz * _MB_Res.w;
                     float3 dlo = uA * sizeA, dhi = (1 - uA) * sizeA;
-                    S.x *= saturate(min(min(dlo.x, dlo.z), min(dhi.x, min(dhi.y, dhi.z))) / 3.0);
+                    float edgeD = min(min(dlo.x, dlo.z), min(dhi.x, min(dhi.y, dhi.z)));
+                    float edgeW = _MB_EdgeFade > 0 ? _MB_EdgeFade : 3.0;
+                    if (_MB_EdgeRag > 0 && !noNoise && edgeD < edgeW + _MB_EdgeRag)
+                    {
+                        // (a fire's grid: the smoke drifts out of it on the wind - a fade by the distance alone drew the
+                        // box's face as a straight wall of smoke. The fade's depth swings with noise riding on the gas, so
+                        // the smoke frays out in lumps and wisps over the band, the gas carrying its frayed edge along)
+                        float4 RE = _MB_R.SampleLevel(mb_linear_clamp_sampler, uA, 0);
+                        float en = NF(RE.xyz * 0.4 + RE.w * 9.0, nt) + 0.35 * (N1(P * 1.3 + RE.w * 3.0, nt) - 0.5);
+                        S.x *= smoothstep(0.0, 1.0, saturate((edgeD + (en - 0.5) * 2.6 * _MB_EdgeRag) / edgeW));
+                    }
+                    else S.x *= saturate(edgeD / edgeW);
+                }
+                if (_MB_FireFade.x > 0.5 && S.x > 1e-4)
+                {
+                    // (FireVolume, the column straight off the flames: the volume draws only the smoke near the flames;
+                    // from as far from a source as its column's puffs fill in it fades out, ragged with noise on the gas)
+                    float dmin = 1e9;
+                    for (int fi = 0; fi < 8; fi++)
+                    {
+                        if (fi >= (int)_MB_FireFade.x) break;
+                        dmin = min(dmin, length(P - _MB_FireSrc[fi].xyz) - _MB_FireSrc[fi].w);
+                    }
+                    float fenN = 0.5;
+                    if (!noNoise)
+                    {
+                        float4 RF = _MB_R.SampleLevel(mb_linear_clamp_sampler, uA, 0);
+                        fenN = NF(RF.xyz * 0.28 + RF.w * 5.0, nt) + 0.3 * (N1(P * 0.9 + RF.w * 2.0, nt) - 0.5);
+                    }
+                    S.x *= 1.0 - smoothstep(0.0, 1.0, saturate((dmin + (fenN - 0.5) * 2.0 * _MB_FireFade.z) / max(_MB_FireFade.y, 0.1)));
                 }
                 if (S.x > 2e-4 || S.y > 0.05) { R = _MB_R.SampleLevel(mb_linear_clamp_sampler, uA, 0); Lt = _MB_L.SampleLevel(mb_linear_clamp_sampler, uA, 0); }
             }
@@ -258,7 +293,7 @@ Shader "Hidden/TankRig/BlastRaymarch"
                     sigD = _MB_DustLook.y * dTot;
                     float2 LD = _MB_LD.SampleLevel(mb_linear_clamp_sampler, uD, 0);
                     float tD = noNoise ? 0.5 : N1(P * 0.5 + DD.w * 3.0, nt);
-                    float3 albD = lerp(float3(0.74, 0.66, 0.54), float3(0.64, 0.57, 0.47), tD);   // dry dust: light grey-tan
+                    float3 albD = lerp(float3(0.74, 0.66, 0.54), float3(0.64, 0.57, 0.47), tD) * (_MB_DustLook.z > 0 ? _MB_DustLook.z : 1.0);   // dry dust: light grey-tan (z: darker soil)
                     albD = lerp(albD, albD * 0.7, saturate(DD.y / max(DD.x + DD.y, 1e-4)));   // coarse grit is darker
                     float3 fireLD = all(uA >= 0) && all(uA <= 1) ? _MB_FL.SampleLevel(mb_linear_clamp_sampler, uA, 0).rgb * _MB_Look3.x : 0;
                     srcD = albD * (sunL * (0.25 + 0.75 * LD.x) + _MB_Ambient.rgb * (0.5 + 0.5 * LD.y) + fireLD);   // multiple scattering keeps dense dust bright
@@ -281,7 +316,7 @@ Shader "Hidden/TankRig/BlastRaymarch"
             float3 albedo = lerp(float3(0.86, 0.82, 0.75), float3(0.79, 0.84, 0.93), tint);
             albedo = lerp(albedo, float3(0.80, 0.86, 0.97), saturate(1.0 - S.x / 0.08) * 0.5);
             albedo = lerp(albedo, float3(0.93, 0.94, 0.96), smoothstep(0.86, 0.92, R.w));
-            albedo = lerp(albedo, float3(0.30, 0.24, 0.18), saturate(S.w));
+            albedo = lerp(albedo, _MB_Look3.w > 0 ? _MB_Look3.w * float3(1.0, 0.88, 0.76) : float3(0.30, 0.24, 0.18), saturate(S.w * (_MB_DustLook.w > 0 ? _MB_DustLook.w : 1.0)));   // (a burst's TNT soot is darker)
             albedo = lerp(albedo, lerp(float3(0.64, 0.50, 0.34), float3(0.55, 0.45, 0.33), tint), saturate(-S.w));   // dirt
             float3 fireL = all(uA >= 0) && all(uA <= 1) ? _MB_FL.SampleLevel(mb_linear_clamp_sampler, uA, 0).rgb * _MB_Look3.x : 0;
             float3 inS = albedo * (sunL * Lt.x + _MB_Ambient.rgb * (0.25 + 0.75 * Lt.y) + fireL);

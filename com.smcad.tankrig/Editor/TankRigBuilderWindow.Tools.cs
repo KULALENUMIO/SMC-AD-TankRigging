@@ -81,7 +81,7 @@ namespace TankRig.Editor
             if (GUILayout.Button(new GUIContent("作業ビューを開く", "戦車だけを映す別のウィンドウ。明るく表示し、砲塔などを隠したり、正面・側面から見たりできる。ポイントの配置はそのまま使える")))
                 TankRigWorkView.Open(setup.transform);
             if (view != ViewMode.Free)
-                EditorGUILayout.HelpBox("三面図: 四角いハンドルでこの面の中だけ動きます（奥行きはそのまま）。回転ツール（E）は面の中で回ります。グリッドは 1 ブロック、濃い線は 1 m ごと。", MessageType.None);
+                EditorGUILayout.HelpBox("三面図: 四角いハンドルでこの面の中、色の付いた矢印でその軸だけ動きます（奥行きはそのまま）。回転ツール（E）は面の中で回ります。グリッドは 1 ブロック、濃い線は 1 m ごと。", MessageType.None);
         }
 
         Bounds TankBounds()
@@ -231,6 +231,16 @@ namespace TankRig.Editor
                 Handles.color = color;
                 float hs = HandleUtility.GetHandleSize(pos) * 0.16f;
                 result = Handles.Slider2D(pos, -viewDir, sv.camera.transform.right, sv.camera.transform.up, hs, Handles.RectangleHandleCap, Vector2.zero);
+                // an arrow for each of the tank's axes in the drawing plane: drag along that one only
+                Quaternion axes = setup ? setup.transform.rotation : Quaternion.identity;
+                float len = HandleUtility.GetHandleSize(pos);
+                for (int a = 0; a < 3; a++)
+                {
+                    Vector3 dir = axes * (a == 0 ? Vector3.right : a == 1 ? Vector3.up : Vector3.forward);
+                    if (Mathf.Abs(Vector3.Dot(dir, viewDir)) > 0.5f) continue;
+                    Handles.color = a == 0 ? Handles.xAxisColor : a == 1 ? Handles.yAxisColor : Handles.zAxisColor;
+                    result = Handles.Slider(result, dir, len, Handles.ArrowHandleCap, 0f);
+                }
             }
             else result = Handles.PositionHandle(pos, frame);
             if (!EditorGUI.EndChangeCheck()) return false;
@@ -414,6 +424,7 @@ namespace TankRig.Editor
                 EditorGUILayout.PrefixLabel("位置");
                 PlaceButtons(Target.MachineGun(idx), mg.point);
             }
+            if (mg.point) TransformFields(Target.MachineGun(idx));
             mgSpecFold = EditorGUILayout.Foldout(mgSpecFold, "性能（発射レート・弾・ベルト）", true);
             if (mgSpecFold)
                 using (new EditorGUI.IndentLevelScope())
@@ -513,6 +524,7 @@ namespace TankRig.Editor
                 if (GUILayout.Button(new GUIContent("自動", "砲身・砲架の先端に置き直します"), GUILayout.Width(44f)))
                     pending += () => TankRigBuilder.AutoPlaceSecondaryMuzzle(setup, setup.secondaryTurrets[idx]);
             }
+            if (st.muzzle) TransformFields(Target.Secondary(idx));
 
             if (st.turret)
             {
